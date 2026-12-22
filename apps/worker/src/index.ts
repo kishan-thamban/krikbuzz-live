@@ -1,6 +1,7 @@
 ﻿import { createPrismaClient } from "@krikbuzz/db";
 import { Redis } from "ioredis";
 import { loadWorkerEnv } from "./env.js";
+import { OutboxRelay } from "./outboxRelay.js";
 import { DemoMatchSimulator } from "./simulator.js";
 
 function main(): void {
@@ -13,6 +14,27 @@ function main(): void {
 
   redis.on("error", (err: Error) => {
     console.error("Worker Redis error:", err.message);
+  });
+
+  const relay = new OutboxRelay({
+    prisma,
+    redis,
+    pollIntervalMs: env.outboxPollIntervalMs,
+    leaseSeconds: env.outboxLeaseSeconds,
+    maxAttempts: env.outboxMaxAttempts,
+    baseBackoffMs: env.outboxBackoffBaseMs,
+    retentionDays: env.outboxRetentionDays,
+    onPublished: (event, channel) => {
+      console.log(
+        `[outbox] published ${event.eventType} seq=${event.seq ?? "null"} -> ${channel}`,
+      );
+    },
+    onError: (err, event) => {
+      console.error(
+        `[outbox] error${event ? ` (id=${event.id} seq=${event.seq ?? "null"})` : ""}:`,
+        err instanceof Error ? err.message : err,
+      );
+    },
   });
 
   const simulator = new DemoMatchSimulator({
@@ -29,15 +51,18 @@ function main(): void {
       console.log(
         `[sim:${ball.matchId}] seq=${ball.seq} cycle=${ball.cycle} inn=${ball.innings} ${ball.over}.${ball.ball}${ball.legalBall ? "" : "*"} runs=${ball.totalRuns}${ball.wicket ? " W" : ""} -> ${score.runs}/${score.wickets} (${score.overs})`,
       );
+      // Prompt immediate outbox flush for low delivery latency.
+      relay.nudge();
     },
     onError: (err) => {
       console.error("[sim] error:", err);
     },
   });
 
+  relay.start();
   simulator.start();
   console.log(
-    `Krikbuzz Live Worker started (demo match "${env.demoMatchId}", interval ${env.simulatorIntervalMs}ms).`,
+    `Krikbuzz Live Worker started (demo match "${env.demoMatchId}", interval ${env.simulatorIntervalMs}ms, outbox poll ${env.outboxPollIntervalMs}ms).`,
   );
 
   let shuttingDown = false;
@@ -46,6 +71,7 @@ function main(): void {
     shuttingDown = true;
     console.log(`Worker received ${signal}, shutting down...`);
     await simulator.stop();
+    await relay.stop();
     await redis.quit().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);
     process.exit(0);

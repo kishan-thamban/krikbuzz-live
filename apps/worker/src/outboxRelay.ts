@@ -1,0 +1,195 @@
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import {
+  claimBallOutboxEvents,
+  claimNonBallOutboxEvents,
+  markOutboxFailed,
+  markOutboxPublished,
+  prunePublishedOutboxEvents,
+  type ClaimedOutboxEvent,
+  type PrismaClient,
+} from "@krikbuzz/db";
+import { getMatchEventsChannel } from "@krikbuzz/shared";
+import type { Redis } from "ioredis";
+
+export interface OutboxRelayOptions {
+  prisma: PrismaClient;
+  redis: Pick<Redis, "publish">;
+  workerId?: string;
+  pollIntervalMs?: number;
+  leaseSeconds?: number;
+  batchSize?: number;
+  maxAttempts?: number;
+  baseBackoffMs?: number;
+  retentionDays?: number;
+  pruneEveryMs?: number;
+  onPublished?: (event: ClaimedOutboxEvent, channel: string) => void;
+  onError?: (error: unknown, event?: ClaimedOutboxEvent) => void;
+}
+
+export interface RelayTickStats {
+  ballClaimed: number;
+  nonBallClaimed: number;
+  published: number;
+  failed: number;
+  staleLeaseIgnored: number;
+}
+
+/**
+ * Publishes committed OutboxEvents to Redis pub/sub (`match:<id>:events`).
+ * - Strict per-match ordering for ball events (seq IS NOT NULL).
+ * - Independent FIFO delivery for non-ball events (seq IS NULL).
+ * - Never marks an event PUBLISHED before redis.publish() succeeds.
+ * - Uses lease owner + attempt fencing so stale workers cannot overwrite newer state.
+ */
+export class OutboxRelay {
+  public readonly workerId: string;
+  private readonly prisma: PrismaClient;
+  private readonly redis: Pick<Redis, "publish">;
+  private readonly pollIntervalMs: number;
+  private readonly leaseSeconds: number;
+  private readonly batchSize: number;
+  private readonly maxAttempts: number;
+  private readonly baseBackoffMs: number;
+  private readonly retentionDays: number;
+  private readonly pruneEveryMs: number;
+  private readonly onPublished?: (event: ClaimedOutboxEvent, channel: string) => void;
+  private readonly onError?: (error: unknown, event?: ClaimedOutboxEvent) => void;
+
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+  private ticking = false;
+  private lastPruneAt = 0;
+
+  constructor(options: OutboxRelayOptions) {
+    this.prisma = options.prisma;
+    this.redis = options.redis;
+    this.workerId = options.workerId ?? `${hostname()}-${process.pid}-${randomUUID()}`;
+    this.pollIntervalMs = options.pollIntervalMs ?? 250;
+    this.leaseSeconds = options.leaseSeconds ?? 30;
+    this.batchSize = options.batchSize ?? 25;
+    this.maxAttempts = options.maxAttempts ?? 5;
+    this.baseBackoffMs = options.baseBackoffMs ?? 500;
+    this.retentionDays = options.retentionDays ?? 7;
+    this.pruneEveryMs = options.pruneEveryMs ?? 60 * 60 * 1000;
+    this.onPublished = options.onPublished;
+    this.onError = options.onError;
+  }
+
+  private async publishOne(
+    event: ClaimedOutboxEvent,
+    stats: RelayTickStats,
+  ): Promise<void> {
+    const channel = getMatchEventsChannel(event.matchId);
+    const fence = {
+      id: event.id,
+      leaseOwner: event.leaseOwner,
+      attempts: event.attempts,
+    };
+
+    try {
+      const serialized = JSON.stringify(event.payload);
+      // Only mark PUBLISHED AFTER Redis publish resolves cleanly.
+      await this.redis.publish(channel, serialized);
+
+      const marked = await markOutboxPublished(this.prisma, fence);
+      if (marked) {
+        stats.published += 1;
+        this.onPublished?.(event, channel);
+      } else {
+        stats.staleLeaseIgnored += 1;
+      }
+    } catch (error) {
+      stats.failed += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        const marked = await markOutboxFailed(this.prisma, fence, {
+          errorMessage: message,
+          maxAttempts: this.maxAttempts,
+          baseBackoffMs: this.baseBackoffMs,
+        });
+        if (!marked) {
+          stats.staleLeaseIgnored += 1;
+        }
+      } catch (markErr) {
+        this.onError?.(markErr, event);
+      }
+      this.onError?.(error, event);
+    }
+  }
+
+  async tick(): Promise<RelayTickStats> {
+    const stats: RelayTickStats = {
+      ballClaimed: 0,
+      nonBallClaimed: 0,
+      published: 0,
+      failed: 0,
+      staleLeaseIgnored: 0,
+    };
+
+    if (this.ticking) return stats;
+    this.ticking = true;
+
+    try {
+      const claimOpts = {
+        workerId: this.workerId,
+        leaseSeconds: this.leaseSeconds,
+        limit: this.batchSize,
+      };
+
+      const ballEvents = await claimBallOutboxEvents(this.prisma, claimOpts);
+      stats.ballClaimed = ballEvents.length;
+      for (const event of ballEvents) {
+        await this.publishOne(event, stats);
+      }
+
+      const nonBallEvents = await claimNonBallOutboxEvents(this.prisma, claimOpts);
+      stats.nonBallClaimed = nonBallEvents.length;
+      for (const event of nonBallEvents) {
+        await this.publishOne(event, stats);
+      }
+
+      const now = Date.now();
+      if (now - this.lastPruneAt >= this.pruneEveryMs) {
+        this.lastPruneAt = now;
+        await prunePublishedOutboxEvents(this.prisma, {
+          retentionDays: this.retentionDays,
+          batchSize: 1000,
+        });
+      }
+    } catch (error) {
+      this.onError?.(error);
+    } finally {
+      this.ticking = false;
+    }
+
+    return stats;
+  }
+
+  nudge(): void {
+    if (!this.running || this.ticking) return;
+    void this.tick();
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+
+    const scheduleNext = () => {
+      if (!this.running) return;
+      this.timer = setTimeout(() => {
+        void this.tick().finally(scheduleNext);
+      }, this.pollIntervalMs);
+    };
+
+    void this.tick().finally(scheduleNext);
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}

@@ -17,6 +17,17 @@ export {
   type MatchScoreboardView,
 } from "./balls.js";
 export {
+  claimBallOutboxEvents,
+  claimNonBallOutboxEvents,
+  markOutboxFailed,
+  markOutboxPublished,
+  prunePublishedOutboxEvents,
+  type ClaimedOutboxEvent,
+  type ClaimOutboxOptions,
+  type MarkFailedOptions,
+  type OutboxFence,
+} from "./outbox.js";
+export {
   PrismaClient,
   Prisma,
   MatchStatus,
