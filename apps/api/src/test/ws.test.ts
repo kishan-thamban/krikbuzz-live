@@ -365,6 +365,81 @@ describe("WebSocket match event hub, replay, and recovery", () => {
     client.ws.close();
   });
 
+  it("recovers automatically after a real Redis subscriber TCP disconnect (CLIENT KILL)", async () => {
+    // Use a dedicated subscriber socket for this test so we can terminate its real TCP connection
+    const dedicatedSub = createRedisClient(ctx.env.redisUrl);
+    await new Promise<void>((resolve, reject) => {
+      if (dedicatedSub.status === "ready") return resolve();
+      dedicatedSub.once("ready", resolve);
+      dedicatedSub.once("error", reject);
+    });
+    const subClientId = String(await dedicatedSub.client("ID"));
+
+    const app = createApp(ctx);
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected TCP address");
+    }
+    port = addr.port;
+    hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub: dedicatedSub,
+      heartbeatIntervalMs: 0,
+    });
+
+    try {
+      const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+      await new Promise((r) => setTimeout(r, 100));
+
+      // Live delivery before disconnect
+      const b1 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+      await publishBall(ctx.redis, "demo", b1.ball);
+      await client.waitForCount(1);
+
+      const reconnected = new Promise<void>((resolve) => {
+        dedicatedSub.once("ready", () => resolve());
+      });
+
+      // Server-side kill of ONLY this subscriber's real TCP socket (never touches dev Redis!)
+      await ctx.redis.client("KILL", "ID", subClientId);
+
+      // Commit balls 2 and 3 while subscriber is disconnected/reconnecting
+      const b2 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+      await publishBall(ctx.redis, "demo", b2.ball);
+      await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+
+      // Wait for real automatic reconnect & PostgreSQL catch-up
+      await Promise.race([
+        reconnected,
+        new Promise<void>((_, rej) =>
+          setTimeout(() => rej(new Error("Redis subscriber did not reconnect in time")), 5000),
+        ),
+      ]);
+
+      const recovered = await client.waitForCount(3, 5000);
+      expect(recovered.map((m) => m.seq)).toEqual([1, 2, 3]);
+
+      // Verify live delivery resumes normally with zero duplicates
+      await new Promise((r) => setTimeout(r, 100));
+      const b4 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+      await publishBall(ctx.redis, "demo", b4.ball);
+
+      const afterResume = await client.waitForCount(4, 4000);
+      expect(afterResume.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(client.messages.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
+
+      client.ws.close();
+    } finally {
+      await hub.close();
+      hub = null;
+      await dedicatedSub.quit();
+    }
+  });
+
   it("sends REPLAY_FAILED error and closes cleanly when DB fails during replay", async () => {
     const failingPrisma = new Proxy(ctx.prisma, {
       get(target, prop) {
