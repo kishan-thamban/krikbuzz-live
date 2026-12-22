@@ -1,0 +1,479 @@
+import http, { type Server as HttpServer } from "node:http";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { appendNextBall, MatchStatus } from "@krikbuzz/db";
+import {
+  getBallEventKey,
+  getMatchEventsChannel,
+  type BallStreamEvent,
+} from "@krikbuzz/shared";
+import type { Redis } from "ioredis";
+import { WebSocket } from "ws";
+import { createApp } from "../app.js";
+import { createRedisClient } from "../lib/redis.js";
+import { MatchWebSocketHub, type MatchWebSocketHubOptions } from "../ws/hub.js";
+import { createTestContext, type TestContext } from "./clients.js";
+
+interface ReceivedWsMsg {
+  type: string;
+  seq?: number;
+  matchId?: string;
+  eventId?: string;
+  code?: string;
+  message?: string;
+}
+
+function openWs(url: string): Promise<{
+  ws: WebSocket;
+  messages: ReceivedWsMsg[];
+  waitForCount: (count: number, timeoutMs?: number) => Promise<ReceivedWsMsg[]>;
+  waitForClose: (timeoutMs?: number) => Promise<{ code: number; reason: string }>;
+}> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const messages: ReceivedWsMsg[] = [];
+    const closePromise = new Promise<{ code: number; reason: string }>((res) => {
+      ws.on("close", (code, reason) => res({ code, reason: reason.toString() }));
+    });
+
+    ws.on("message", (data) => {
+      messages.push(JSON.parse(data.toString()) as ReceivedWsMsg);
+    });
+
+    ws.once("open", () => {
+      resolve({
+        ws,
+        messages,
+        waitForCount(count, timeoutMs = 4000) {
+          return new Promise((res, rej) => {
+            if (messages.length >= count) {
+              res(messages.slice(0, count));
+              return;
+            }
+            const timer = setTimeout(() => {
+              ws.off("message", onMsg);
+              rej(
+                new Error(
+                  `Timed out waiting for ${count} WS messages (got ${messages.length}: ${JSON.stringify(messages.map((m) => m.seq ?? m.code))})`,
+                ),
+              );
+            }, timeoutMs);
+            const onMsg = () => {
+              if (messages.length >= count) {
+                clearTimeout(timer);
+                ws.off("message", onMsg);
+                res(messages.slice(0, count));
+              }
+            };
+            ws.on("message", onMsg);
+          });
+        },
+        waitForClose(timeoutMs = 4000) {
+          return Promise.race([
+            closePromise,
+            new Promise<{ code: number; reason: string }>((_, rej) =>
+              setTimeout(() => rej(new Error("Timed out waiting for WS close")), timeoutMs),
+            ),
+          ]);
+        },
+      });
+    });
+
+    ws.once("error", reject);
+  });
+}
+
+function expectUpgradeRejected(url: string, expectedStatus: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.once("unexpected-response", (_req, res) => {
+      try {
+        expect(res.statusCode).toBe(expectedStatus);
+        res.resume();
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+    });
+    ws.once("open", () => {
+      ws.close();
+      reject(new Error(`Expected upgrade rejection ${expectedStatus}, but opened`));
+    });
+    ws.once("error", () => {
+      // handled via unexpected-response
+    });
+  });
+}
+
+async function publishBall(
+  redis: Redis,
+  matchId: string,
+  ball: Omit<BallStreamEvent, "type" | "eventId"> & { eventId?: string },
+): Promise<void> {
+  const payload: BallStreamEvent = {
+    type: "ball",
+    eventId: ball.eventId ?? getBallEventKey(matchId, ball.seq),
+    ...ball,
+  };
+  await redis.publish(getMatchEventsChannel(matchId), JSON.stringify(payload));
+}
+
+describe("WebSocket match event hub, replay, and recovery", () => {
+  let ctx: TestContext;
+  let redisSub: Redis;
+  let server: HttpServer;
+  let hub: MatchWebSocketHub | null = null;
+  let port = 0;
+
+  async function startServer(
+    hubOverrides: Partial<Omit<MatchWebSocketHubOptions, "server" | "prisma" | "redisSub">> = {},
+    prismaOverride?: typeof ctx.prisma,
+  ): Promise<MatchWebSocketHub> {
+    const app = createApp(ctx);
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected TCP address");
+    }
+    port = addr.port;
+    hub = new MatchWebSocketHub({
+      server,
+      prisma: prismaOverride ?? ctx.prisma,
+      redisSub,
+      heartbeatIntervalMs: 0,
+      ...hubOverrides,
+    });
+    return hub;
+  }
+
+  beforeAll(() => {
+    ctx = createTestContext();
+    redisSub = createRedisClient(ctx.env.redisUrl);
+  });
+
+  beforeEach(async () => {
+    await ctx.prisma.outboxEvent.deleteMany({});
+    await ctx.prisma.ball.deleteMany({});
+    await ctx.prisma.match.deleteMany({});
+    await ctx.redis.flushdb();
+
+    await ctx.prisma.match.createMany({
+      data: [
+        {
+          id: "demo",
+          name: "Demo",
+          teamA: "India",
+          teamB: "Australia",
+          status: MatchStatus.LIVE,
+          oversLimit: 20,
+          nextSeq: 1,
+          cycle: 1,
+        },
+        {
+          id: "other",
+          name: "Other",
+          teamA: "England",
+          teamB: "South Africa",
+          status: MatchStatus.LIVE,
+          oversLimit: 20,
+          nextSeq: 1,
+          cycle: 1,
+        },
+      ],
+    });
+  });
+
+  afterEach(async () => {
+    if (hub) {
+      await hub.close();
+      hub = null;
+    }
+    if (server?.listening) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  afterAll(async () => {
+    await redisSub.quit();
+    await ctx.cleanup();
+  });
+
+  it("delivers live balls to multiple clients and isolates rooms across matches", async () => {
+    await startServer();
+    const demo1 = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const demo2 = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const other1 = await openWs(`ws://127.0.0.1:${port}/ws?matchId=other&since=0`);
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    const b1 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    const b2 = await appendNextBall(ctx.prisma, {
+      matchId: "other",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    await publishBall(ctx.redis, "demo", b1.ball);
+    await publishBall(ctx.redis, "other", b2.ball);
+
+    const [d1Msgs, d2Msgs, o1Msgs] = await Promise.all([
+      demo1.waitForCount(1),
+      demo2.waitForCount(1),
+      other1.waitForCount(1),
+    ]);
+
+    expect(d1Msgs[0]).toMatchObject({ type: "ball", matchId: "demo", seq: 1 });
+    expect(d2Msgs[0]).toMatchObject({ type: "ball", matchId: "demo", seq: 1 });
+    expect(o1Msgs[0]).toMatchObject({ type: "ball", matchId: "other", seq: 1 });
+
+    await new Promise((r) => setTimeout(r, 60));
+    expect(demo1.messages).toHaveLength(1);
+    expect(other1.messages).toHaveLength(1);
+
+    demo1.ws.close();
+    demo2.ws.close();
+    other1.ws.close();
+  });
+
+  it("replays missed balls strictly in order on reconnect with since=N", async () => {
+    await startServer();
+    for (let i = 0; i < 4; i++) {
+      await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    }
+
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=2`);
+    const replayed = await client.waitForCount(2);
+    expect(replayed.map((m) => m.seq)).toEqual([3, 4]);
+
+    const b5 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    await publishBall(ctx.redis, "demo", b5.ball);
+
+    const withLive = await client.waitForCount(3);
+    expect(withLive.map((m) => m.seq)).toEqual([3, 4, 5]);
+    client.ws.close();
+  });
+
+  it("handles a live ball published during replay without gaps or duplicates", async () => {
+    const b1 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    let injected = false;
+
+    await startServer({
+      onBeforeReplayQuery: async (matchId) => {
+        if (injected) return;
+        injected = true;
+        // Ball 2 commits AND publishes via Redis BEFORE the replay DB query runs
+        const b2 = await appendNextBall(ctx.prisma, {
+          matchId,
+          autoLoop: true,
+          rng: () => 0.1,
+        });
+        await publishBall(ctx.redis, matchId, b2.ball);
+        await new Promise((r) => setTimeout(r, 40));
+      },
+    });
+
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const msgs = await client.waitForCount(2);
+    expect(msgs.map((m) => m.seq)).toEqual([b1.ball.seq, 2]);
+
+    await new Promise((r) => setTimeout(r, 100));
+    expect(client.messages.map((m) => m.seq)).toEqual([1, 2]);
+    client.ws.close();
+  });
+
+  it("deduplicates duplicate Redis publications and ignores malformed payloads", async () => {
+    const invalidLog: string[] = [];
+    await startServer({
+      onInvalidPayload: (_ch, reason) => {
+        invalidLog.push(reason);
+      },
+    });
+
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const b1 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    const b2 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+
+    // Malformed JSON and invalid schema must not crash hub
+    await ctx.redis.publish(getMatchEventsChannel("demo"), "{not-json");
+    await ctx.redis.publish(
+      getMatchEventsChannel("demo"),
+      JSON.stringify({ type: "ball", seq: "bad" }),
+    );
+
+    // Publish seq 1 twice (simulating publish-before-crash outbox retry), then seq 2
+    await publishBall(ctx.redis, "demo", b1.ball);
+    await publishBall(ctx.redis, "demo", b1.ball);
+    await publishBall(ctx.redis, "demo", b2.ball);
+
+    const msgs = await client.waitForCount(2);
+    expect(msgs.map((m) => m.seq)).toEqual([1, 2]);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(client.messages).toHaveLength(2);
+    expect(invalidLog.length).toBeGreaterThanOrEqual(2);
+    client.ws.close();
+  });
+
+  it("recovers sequence gaps when Redis delivers an out-of-order higher seq", async () => {
+    await startServer({ gapRetryMs: 50 });
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const b1 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    const b2 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    const b3 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+
+    await publishBall(ctx.redis, "demo", b1.ball);
+    await client.waitForCount(1);
+
+    // Deliver seq 3 BEFORE seq 2 -> hub must recover seq 2 from PostgreSQL first!
+    await publishBall(ctx.redis, "demo", b3.ball);
+    const msgs = await client.waitForCount(3);
+    expect(msgs.map((m) => m.seq)).toEqual([1, 2, 3]);
+
+    // Late duplicate seq 2 is ignored
+    await publishBall(ctx.redis, "demo", b2.ball);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(client.messages.map((m) => m.seq)).toEqual([1, 2, 3]);
+    client.ws.close();
+  });
+
+  it("catches up missed balls from PostgreSQL after Redis reconnect", async () => {
+    const activeHub = await startServer();
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const b1 = await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    await publishBall(ctx.redis, "demo", b1.ball);
+    await client.waitForCount(1);
+
+    // Ball 2 committed while Redis pub/sub missed publishing
+    await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+
+    // Simulate Redis resubscribe/ready reconnect recovery
+    await activeHub.handleRedisReconnect();
+    const msgs = await client.waitForCount(2);
+    expect(msgs.map((m) => m.seq)).toEqual([1, 2]);
+    client.ws.close();
+  });
+
+  it("sends REPLAY_FAILED error and closes cleanly when DB fails during replay", async () => {
+    const failingPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "ball") {
+          return {
+            findMany: vi.fn().mockRejectedValue(new Error("DB offline")),
+          };
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    await startServer({}, failingPrisma);
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const closed = await client.waitForClose();
+
+    expect(closed.code).toBe(1011);
+    expect(client.messages[0]).toMatchObject({
+      type: "error",
+      code: "REPLAY_FAILED",
+    });
+  });
+
+  it("evicts slow clients exceeding buffer limit and cleans up room state", async () => {
+    let releaseReplay = (): void => undefined;
+    const replayGate = new Promise<void>((res) => {
+      releaseReplay = res;
+    });
+
+    const activeHub = await startServer({
+      maxBufferSize: 2,
+      onBeforeReplayQuery: async () => {
+        await replayGate;
+      },
+    });
+
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Push 3 distinct live balls while client is stuck replaying (buffer cap = 2)
+    for (let i = 0; i < 3; i++) {
+      const b = await appendNextBall(ctx.prisma, {
+        matchId: "demo",
+        autoLoop: true,
+        rng: () => 0.1,
+      });
+      await publishBall(ctx.redis, "demo", b.ball);
+    }
+
+    const closed = await client.waitForClose();
+    expect(closed.code).toBe(1013);
+    expect(client.messages[0]).toMatchObject({
+      type: "error",
+      code: "SLOW_CLIENT",
+    });
+    expect(activeHub.getActiveClientCount("demo")).toBe(0);
+    releaseReplay();
+  });
+
+  it("rejects invalid parameters, unknown matches, and wrong paths on upgrade", async () => {
+    await startServer();
+    await expectUpgradeRejected(`ws://127.0.0.1:${port}/ws`, 400);
+    await expectUpgradeRejected(`ws://127.0.0.1:${port}/ws?matchId=demo&since=-1`, 400);
+    await expectUpgradeRejected(`ws://127.0.0.1:${port}/ws?matchId=demo&since=abc`, 400);
+    await expectUpgradeRejected(`ws://127.0.0.1:${port}/ws?matchId=nonexistent&since=0`, 404);
+    await expectUpgradeRejected(`ws://127.0.0.1:${port}/wrong-path?matchId=demo`, 404);
+  });
+
+  it("closes active clients cleanly on server shutdown", async () => {
+    const activeHub = await startServer();
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(activeHub.getActiveClientCount("demo")).toBe(1);
+
+    await activeHub.close();
+    hub = null;
+    const closed = await client.waitForClose();
+    expect(closed.code).toBe(1001);
+    expect(activeHub.getActiveClientCount()).toBe(0);
+  });
+
+  it("delivers live balls to 50 simultaneous clients within 1 second", async () => {
+    await startServer();
+    const clients = await Promise.all(
+      Array.from({ length: 50 }, () =>
+        openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+
+    const start = Date.now();
+    const b1 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    await publishBall(ctx.redis, "demo", b1.ball);
+
+    const allReceived = await Promise.all(
+      clients.map((c) => c.waitForCount(1, 2000)),
+    );
+    const elapsedMs = Date.now() - start;
+
+    expect(elapsedMs).toBeLessThan(1000);
+    for (const msgs of allReceived) {
+      expect(msgs[0]).toMatchObject({ type: "ball", matchId: "demo", seq: 1 });
+    }
+    for (const c of clients) {
+      c.ws.close();
+    }
+  });
+});
