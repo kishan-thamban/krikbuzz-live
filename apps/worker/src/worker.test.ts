@@ -12,7 +12,7 @@ import {
   prunePublishedOutboxEvents,
   type PrismaClient,
 } from "@krikbuzz/db";
-import { getMatchEventsChannel } from "@krikbuzz/shared";
+import { getBallEventKey, getMatchEventsChannel } from "@krikbuzz/shared";
 import { Redis } from "ioredis";
 import { OutboxRelay } from "./outboxRelay.js";
 import { DemoMatchSimulator } from "./simulator.js";
@@ -452,5 +452,83 @@ describe("demo simulator and transactional outbox relay", () => {
       await prisma.outboxEvent.findMany({ orderBy: { seq: "asc" } })
     ).map((r) => r.seq);
     expect(remainingSeqs).toEqual([2, 3, 4, 5]);
+  });
+
+  it("handles publish-before-crash duplicate retry safely with stable event identity", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    const appended = await appendNextBall(prisma, {
+      matchId,
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+
+    const channel = getMatchEventsChannel(matchId);
+    const rawPublished: Array<{ eventId?: string; matchId: string; seq: number }> = [];
+    await redisSub.subscribe(channel);
+    redisSub.on("message", (_ch, msg) => {
+      rawPublished.push(
+        JSON.parse(msg) as { eventId?: string; matchId: string; seq: number },
+      );
+    });
+
+    // Worker 1 claims seq=1, publishes to Redis, then CRASHES before markOutboxPublished
+    const [claim1] = await claimBallOutboxEvents(prisma, {
+      workerId: "crash-worker-1",
+      leaseSeconds: 30,
+      limit: 5,
+    });
+    await redis.publish(channel, JSON.stringify(claim1!.payload));
+
+    // Simulate lease expiry without acknowledgement
+    await prisma.outboxEvent.update({
+      where: { id: claim1!.id },
+      data: { leaseExpiresAt: new Date(Date.now() - 5000) },
+    });
+
+    // Worker 2 reclaims and republishes via OutboxRelay -> succeeds and marks PUBLISHED
+    const relay2 = new OutboxRelay({
+      prisma,
+      redis,
+      workerId: "recovery-worker-2",
+    });
+    await relay2.tick();
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Redis received 2 publications, both carrying the identical stable identity
+    expect(rawPublished).toHaveLength(2);
+    const expectedKey = getBallEventKey(matchId, 1);
+    expect(rawPublished[0]?.eventId).toBe(expectedKey);
+    expect(rawPublished[1]?.eventId).toBe(expectedKey);
+
+    // Consumer deduplicating by (matchId, seq) delivers strictly once
+    const deliveredKeys = new Set<string>();
+    const deliveredSeqs: number[] = [];
+    for (const evt of rawPublished) {
+      const key = evt.eventId ?? getBallEventKey(evt.matchId, evt.seq);
+      if (!deliveredKeys.has(key)) {
+        deliveredKeys.add(key);
+        deliveredSeqs.push(evt.seq);
+      }
+    }
+    expect(deliveredSeqs).toEqual([1]);
+
+    const finalRow = await prisma.outboxEvent.findUnique({
+      where: { id: appended.outboxEventId },
+    });
+    expect(finalRow?.status).toBe(OutboxStatus.PUBLISHED);
+    expect(finalRow?.attempts).toBe(2);
+
+    await redisSub.unsubscribe(channel);
   });
 });

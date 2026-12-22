@@ -16,3 +16,11 @@ export function getMatchEventsChannel(matchId: string): string {
 }
 
 export const MATCH_EVENTS_PATTERN = "match:*:events";
+
+/**
+ * Stable deduplication identity for ball events across outbox retries and
+ * duplicate Redis pub/sub publications.
+ */
+export function getBallEventKey(matchId: string, seq: number): string {
+  return `ball:${matchId}:${seq}`;
+}

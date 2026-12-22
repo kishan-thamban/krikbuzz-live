@@ -62,6 +62,39 @@ export const askRequestSchema = z.object({
 
 export const dismissalTypeSchema = z.enum(DISMISSAL_TYPES);
 
+export const ballStreamEventSchema = z.object({
+  type: z.literal("ball"),
+  eventId: z.string().trim().min(1).max(200).optional(),
+  id: z.string().trim().min(1).max(128),
+  matchId: z.string().trim().min(1).max(128),
+  seq: z.number().int().min(1),
+  cycle: z.number().int().min(1),
+  innings: z.union([z.literal(1), z.literal(2)]),
+  over: z.number().int().min(0),
+  ball: z.number().int().min(1),
+  battingTeam: z.string().min(1),
+  bowlingTeam: z.string().min(1),
+  batter: z.string().min(1),
+  bowler: z.string().min(1),
+  runs: z.number().int().min(0),
+  wideRuns: z.number().int().min(0),
+  noBallRuns: z.number().int().min(0),
+  byeRuns: z.number().int().min(0),
+  legByeRuns: z.number().int().min(0),
+  penaltyRuns: z.number().int().min(0),
+  extras: z.number().int().min(0),
+  totalRuns: z.number().int().min(0),
+  wicket: z.boolean(),
+  dismissalType: dismissalTypeSchema.nullable().optional(),
+  dismissedBatter: z.string().min(1).nullable().optional(),
+  legalBall: z.boolean(),
+  commentary: z.string().nullable().optional(),
+  commentaryAt: z.string().nullable().optional(),
+  timestamp: z.string().min(1),
+});
+
+export type BallStreamEvent = z.infer<typeof ballStreamEventSchema>;
+
 export const matchIdParamSchema = z.object({
   id: z.string().trim().min(1).max(128),
 });

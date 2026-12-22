@@ -3,6 +3,7 @@ import {
   deriveMatchState,
   finalizeAndValidateDelivery,
   generateSimulatedDelivery,
+  getBallEventKey,
   OUTBOX_EVENT_TYPES,
   type BallEvent,
   type DeliveryDraft,
@@ -283,6 +284,7 @@ export async function appendNextBall(
         seq,
         payload: {
           type: "ball",
+          eventId: getBallEventKey(options.matchId, seq),
           ...ballEvent,
         } as unknown as Prisma.InputJsonValue,
         status: OutboxStatus.PENDING,
