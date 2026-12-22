@@ -256,6 +256,158 @@ export async function listFailedOutboxEvents(
   }));
 }
 
+export interface OutboxEventDetailView extends FailedOutboxEventView {
+  aggregateId: string;
+  payload: unknown;
+  status: "PENDING" | "PROCESSING" | "PUBLISHED" | "FAILED";
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  publishedAt: string | null;
+}
+
+function toOutboxDetailView(row: {
+  id: string;
+  matchId: string;
+  eventType: string;
+  aggregateId: string;
+  seq: number | null;
+  payload: unknown;
+  status: "PENDING" | "PROCESSING" | "PUBLISHED" | "FAILED";
+  attempts: number;
+  lastError: string | null;
+  leaseOwner: string | null;
+  leaseExpiresAt: Date | null;
+  availableAt: Date;
+  publishedAt: Date | null;
+  createdAt: Date;
+}): OutboxEventDetailView {
+  return {
+    id: row.id,
+    matchId: row.matchId,
+    eventType: row.eventType,
+    aggregateId: row.aggregateId,
+    seq: row.seq,
+    payload: row.payload,
+    status: row.status,
+    attempts: row.attempts,
+    lastError: row.lastError,
+    leaseOwner: row.leaseOwner,
+    leaseExpiresAt: row.leaseExpiresAt ? row.leaseExpiresAt.toISOString() : null,
+    availableAt: row.availableAt.toISOString(),
+    publishedAt: row.publishedAt ? row.publishedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/**
+ * Inspects a single outbox event without mutating it.
+ */
+export async function getOutboxEventById(
+  prisma: PrismaClient,
+  eventId: string,
+): Promise<OutboxEventDetailView | null> {
+  const row = await prisma.outboxEvent.findUnique({ where: { id: eventId } });
+  return row ? toOutboxDetailView(row) : null;
+}
+
+export type RequeueOutboxResult =
+  | { outcome: "not_found" }
+  | { outcome: "active_lease"; event: OutboxEventDetailView }
+  | { outcome: "invalid_state"; event: OutboxEventDetailView }
+  | { outcome: "already_pending"; event: OutboxEventDetailView }
+  | { outcome: "already_published"; event: OutboxEventDetailView }
+  | {
+      outcome: "requeued";
+      previousAttempts: number;
+      previousError: string | null;
+      event: OutboxEventDetailView;
+    };
+
+/**
+ * Safely requeues a permanently FAILED outbox event for relay retry.
+ * - Locks the OutboxEvent row (`FOR UPDATE`) to prevent races with relays.
+ * - Strictly preserves matchId, eventType, aggregateId, seq, and payload (incl. eventId).
+ * - Never creates a second Ball or allocates a new sequence number.
+ * - Idempotent for ALREADY PENDING and ALREADY PUBLISHED events.
+ * - Rejects actively leased PROCESSING events (409).
+ */
+export async function requeueFailedOutboxEvent(
+  prisma: PrismaClient,
+  options: { eventId: string; requestedBy: string },
+): Promise<RequeueOutboxResult> {
+  return prisma.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw<
+      Array<{
+        id: string;
+        matchId: string;
+        eventType: string;
+        aggregateId: string;
+        seq: number | null;
+        payload: unknown;
+        status: "PENDING" | "PROCESSING" | "PUBLISHED" | "FAILED";
+        attempts: number;
+        lastError: string | null;
+        leaseOwner: string | null;
+        leaseExpiresAt: Date | null;
+        availableAt: Date;
+        publishedAt: Date | null;
+        createdAt: Date;
+      }>
+    >`
+      SELECT
+        "id", "matchId", "eventType", "aggregateId", "seq", "payload",
+        "status", "attempts", "lastError", "leaseOwner", "leaseExpiresAt",
+        "availableAt", "publishedAt", "createdAt"
+      FROM "OutboxEvent"
+      WHERE "id" = ${options.eventId}
+      FOR UPDATE
+    `;
+
+    const row = locked[0];
+    if (!row) {
+      return { outcome: "not_found" };
+    }
+
+    if (row.status === "PUBLISHED") {
+      return { outcome: "already_published", event: toOutboxDetailView(row) };
+    }
+
+    if (row.status === "PENDING") {
+      return { outcome: "already_pending", event: toOutboxDetailView(row) };
+    }
+
+    if (row.status === "PROCESSING") {
+      if (row.leaseExpiresAt && row.leaseExpiresAt.getTime() > Date.now()) {
+        return { outcome: "active_lease", event: toOutboxDetailView(row) };
+      }
+      return { outcome: "invalid_state", event: toOutboxDetailView(row) };
+    }
+
+    const auditNote = `[requeued by ${options.requestedBy} at ${new Date().toISOString()} prevAttempts=${row.attempts}]${
+      row.lastError ? ` ${row.lastError}` : ""
+    }`.slice(0, 1000);
+
+    const updated = await tx.outboxEvent.update({
+      where: { id: row.id },
+      data: {
+        status: "PENDING",
+        attempts: 0,
+        availableAt: new Date(),
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastError: auditNote,
+      },
+    });
+
+    return {
+      outcome: "requeued",
+      previousAttempts: row.attempts,
+      previousError: row.lastError,
+      event: toOutboxDetailView(updated),
+    };
+  });
+}
+
 /**
  * Safe batched retention cleanup.
  * Deletes ONLY published events past retention with no active lease.

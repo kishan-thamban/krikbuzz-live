@@ -19,15 +19,19 @@ export {
 export {
   claimBallOutboxEvents,
   claimNonBallOutboxEvents,
+  getOutboxEventById,
   listFailedOutboxEvents,
   markOutboxFailed,
   markOutboxPublished,
   prunePublishedOutboxEvents,
+  requeueFailedOutboxEvent,
   type ClaimedOutboxEvent,
   type ClaimOutboxOptions,
   type FailedOutboxEventView,
   type MarkFailedOptions,
+  type OutboxEventDetailView,
   type OutboxFence,
+  type RequeueOutboxResult,
 } from "./outbox.js";
 export {
   PrismaClient,
