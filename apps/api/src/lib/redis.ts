@@ -1,10 +1,19 @@
-﻿import "dotenv/config";
-import { Redis } from "ioredis";
+﻿import { Redis } from "ioredis";
 
-export const redis = new Redis(
-  process.env.REDIS_URL ?? "redis://localhost:6379"
-);
+export function createRedisClient(redisUrl: string): Redis {
+  if (!redisUrl || redisUrl.trim().length === 0) {
+    throw new Error("createRedisClient requires a non-empty redisUrl");
+  }
 
-redis.on("error", (error: Error) => {
-  console.error("Redis connection error:", error.message);
-});
+  const client = new Redis(redisUrl, {
+    maxRetriesPerRequest: 2,
+    enableReadyCheck: true,
+    lazyConnect: false,
+  });
+
+  client.on("error", (error: Error) => {
+    console.error("Redis connection error:", error.message);
+  });
+
+  return client;
+}

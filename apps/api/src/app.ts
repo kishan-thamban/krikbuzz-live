@@ -1,29 +1,62 @@
 import express, { type Express } from "express";
 import cors from "cors";
 import helmet from "helmet";
-import { prisma } from "./lib/prisma.js";
-import { redis } from "./lib/redis.js";
+import type { PrismaClient } from "@krikbuzz/db";
+import type { Redis } from "ioredis";
+import type { AppEnv } from "./lib/env.js";
+import { AppError } from "./lib/errors.js";
+import { createJwtHelpers } from "./lib/jwt.js";
+import { createErrorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+import { createAuthRouter } from "./routes/auth.js";
+import { createHealthRouter } from "./routes/health.js";
 
-const app: Express = express();
+export interface AppDependencies {
+  env: AppEnv;
+  prisma: PrismaClient;
+  redis: Redis;
+}
 
-app.use(helmet());
-app.use(cors());
-app.use(express.json());
+export function createApp(deps: AppDependencies): Express {
+  const app: Express = express();
+  const jwt = createJwtHelpers(deps.env);
 
-app.get("/api/health", async (_req, res) => {
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    await redis.ping();
+  app.set("trust proxy", deps.env.trustProxy);
+  app.use(helmet());
 
-    res.status(200).json({
-      status: "ok",
-      database: "connected",
-      redis: "connected",
-    });
-  } catch (error) {
-    console.error("Health check failed:", error);
-    res.status(503).json({ status: "error" });
-  }
-});
+  const allowedOrigins = new Set(deps.env.corsOrigins);
+  const allowWildcard = allowedOrigins.has("*");
+  app.use(
+    cors({
+      origin(origin, callback) {
+        // Allow same-origin / non-browser requests with no Origin header
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        if (allowWildcard || allowedOrigins.has(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(new AppError(403, "Origin not allowed by CORS", "CORS_FORBIDDEN"));
+      },
+      credentials: !allowWildcard,
+    }),
+  );
 
-export default app;
+  app.use(express.json({ limit: "64kb" }));
+
+  app.use(createHealthRouter({ prisma: deps.prisma, redis: deps.redis }));
+  app.use(
+    createAuthRouter({
+      prisma: deps.prisma,
+      redis: deps.redis,
+      jwt,
+      env: deps.env,
+    }),
+  );
+
+  app.use(notFoundHandler);
+  app.use(createErrorHandler(deps.env));
+
+  return app;
+}

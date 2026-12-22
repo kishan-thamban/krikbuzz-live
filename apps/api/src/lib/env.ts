@@ -1,0 +1,156 @@
+import "dotenv/config";
+import { z } from "zod";
+
+const DURATION_REGEX = /^\d+[smhd]$/;
+
+function parseCorsOrigins(raw: string, nodeEnv: string): string[] {
+  const parts = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+
+  if (parts.length === 0) {
+    throw new Error("CORS_ORIGIN must contain at least one origin");
+  }
+
+  for (const origin of parts) {
+    if (origin === "*") {
+      if (nodeEnv === "production") {
+        throw new Error('CORS_ORIGIN cannot contain wildcard "*" in production');
+      }
+      continue;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw new Error(`Invalid CORS_ORIGIN entry: "${origin}"`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`CORS_ORIGIN must use http or https: "${origin}"`);
+    }
+  }
+
+  return parts;
+}
+
+function parseTrustProxy(raw: string | undefined): boolean | number {
+  if (raw === undefined || raw.trim() === "" || raw.trim().toLowerCase() === "false") {
+    return false;
+  }
+  if (raw.trim().toLowerCase() === "true") {
+    return true;
+  }
+  const num = Number(raw.trim());
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error('TRUST_PROXY must be "false", "true", or a non-negative integer');
+  }
+  return num;
+}
+
+const rawEnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  DATABASE_URL: z.string().trim().min(1, "DATABASE_URL is required"),
+  REDIS_URL: z.string().trim().min(1).optional(),
+  JWT_SECRET: z
+    .string()
+    .min(32, "JWT_SECRET must be at least 32 characters long"),
+  JWT_EXPIRES_IN: z
+    .string()
+    .trim()
+    .regex(DURATION_REGEX, "JWT_EXPIRES_IN must match <number><s|m|h|d> (e.g. 24h)")
+    .default("24h"),
+  CORS_ORIGIN: z.string().optional(),
+  TRUST_PROXY: z.string().optional(),
+  AUTH_SIGNUP_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
+  AUTH_LOGIN_RATE_LIMIT: z.coerce.number().int().min(1).default(20),
+  AUTH_LOGIN_FAIL_LIMIT: z.coerce.number().int().min(1).default(10),
+  AUTH_RATE_WINDOW_SEC: z.coerce.number().int().min(1).default(900),
+});
+
+export interface AppEnv {
+  readonly nodeEnv: "development" | "test" | "production";
+  readonly port: number;
+  readonly databaseUrl: string;
+  readonly redisUrl: string;
+  readonly jwtSecret: string;
+  readonly jwtExpiresIn: string;
+  readonly corsOrigins: readonly string[];
+  readonly trustProxy: boolean | number;
+  readonly authRateLimit: {
+    readonly signupLimit: number;
+    readonly loginLimit: number;
+    readonly loginFailLimit: number;
+    readonly windowSeconds: number;
+  };
+}
+
+export function loadEnv(
+  source: Record<string, string | undefined> = process.env,
+): AppEnv {
+  const parsed = rawEnvSchema.safeParse(source);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "env"}: ${issue.message}`)
+      .join("; ");
+    throw new Error(`Invalid environment configuration: ${details}`);
+  }
+
+  const data = parsed.data;
+
+  // Validate DATABASE_URL parses cleanly as a URL
+  try {
+    new URL(data.DATABASE_URL);
+  } catch {
+    throw new Error("Invalid environment configuration: DATABASE_URL must be a valid URL");
+  }
+
+  // Redis URL: explicit in production; safe local default in dev/test
+  const redisUrl =
+    data.REDIS_URL ??
+    (data.NODE_ENV === "production" ? undefined : "redis://localhost:6379/0");
+
+  if (!redisUrl) {
+    throw new Error("Invalid environment configuration: REDIS_URL is required in production");
+  }
+  try {
+    new URL(redisUrl);
+  } catch {
+    throw new Error("Invalid environment configuration: REDIS_URL must be a valid URL");
+  }
+
+  // CORS origins: explicit allowlist required in production; localhost:5173 in dev/test
+  const rawCors =
+    data.CORS_ORIGIN !== undefined && data.CORS_ORIGIN.trim().length > 0
+      ? data.CORS_ORIGIN
+      : data.NODE_ENV === "production"
+        ? undefined
+        : "http://localhost:5173";
+
+  if (!rawCors) {
+    throw new Error(
+      "Invalid environment configuration: CORS_ORIGIN must be explicitly configured in production",
+    );
+  }
+
+  const corsOrigins = parseCorsOrigins(rawCors, data.NODE_ENV);
+  const trustProxy = parseTrustProxy(data.TRUST_PROXY);
+
+  return Object.freeze({
+    nodeEnv: data.NODE_ENV,
+    port: data.PORT,
+    databaseUrl: data.DATABASE_URL,
+    redisUrl,
+    jwtSecret: data.JWT_SECRET,
+    jwtExpiresIn: data.JWT_EXPIRES_IN,
+    corsOrigins: Object.freeze(corsOrigins),
+    trustProxy,
+    authRateLimit: Object.freeze({
+      signupLimit: data.AUTH_SIGNUP_RATE_LIMIT,
+      loginLimit: data.AUTH_LOGIN_RATE_LIMIT,
+      loginFailLimit: data.AUTH_LOGIN_FAIL_LIMIT,
+      windowSeconds: data.AUTH_RATE_WINDOW_SEC,
+    }),
+  });
+}
