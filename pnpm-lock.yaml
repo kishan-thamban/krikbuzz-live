@@ -135,6 +135,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@krikbuzz/db':
+        specifier: workspace:*
+        version: link:../../packages/db
       '@krikbuzz/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -147,6 +150,9 @@ importers:
       ioredis:
         specifier: ^6.2.0
         version: 6.2.0
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
@@ -157,6 +163,9 @@ importers:
       typescript:
         specifier: ~7.1.2
         version: 7.1.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@26.6.12)(jsdom@31.3.0(@noble/hashes@1.8.2))(vite@8.4.5(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.1))
 
   packages/db:
     dependencies:
