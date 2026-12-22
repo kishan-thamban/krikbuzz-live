@@ -6,7 +6,11 @@ settings:
 
 importers:
 
-  .: {}
+  .:
+    devDependencies:
+      oxlint:
+        specifier: ^1.98.0
+        version: 1.98.0
 
   apps/api:
     dependencies:

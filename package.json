@@ -10,6 +10,9 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @krikbuzz/shared test && pnpm --filter @krikbuzz/api test && pnpm --filter @krikbuzz/worker test && pnpm --filter web test",
-    "lint": "pnpm --filter web lint"
+    "lint": "pnpm -r lint"
+  },
+  "devDependencies": {
+    "oxlint": "^1.98.0"
   }
 }

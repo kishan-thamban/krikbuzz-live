@@ -149,11 +149,14 @@ export function validateBallDelivery(input: BallValidationInput): ValidationResu
   }
 
   if (!input.wicket) {
-    if (input.dismissalType != null || input.dismissedBatter != null) {
+    if (
+      (input.dismissalType !== null && input.dismissalType !== undefined) ||
+      (input.dismissedBatter !== null && input.dismissedBatter !== undefined)
+    ) {
       errors.push("dismissalType and dismissedBatter must be null when wicket is false");
     }
   } else {
-    if (input.dismissalType == null) {
+    if (input.dismissalType === null || input.dismissalType === undefined) {
       errors.push("dismissalType is required when wicket is true");
     } else if (!DISMISSAL_TYPES.includes(input.dismissalType)) {
       errors.push(`Unsupported dismissalType: ${String(input.dismissalType)}`);
@@ -166,7 +169,7 @@ export function validateBallDelivery(input: BallValidationInput): ValidationResu
       errors.push("dismissedBatter must be a non-empty string when wicket is true");
     }
 
-    if (input.dismissalType != null) {
+    if (input.dismissalType !== null && input.dismissalType !== undefined) {
       if (LEGAL_ONLY_DISMISSALS.has(input.dismissalType) && !input.legalBall) {
         errors.push(`${input.dismissalType} is only valid on a legal delivery`);
       }

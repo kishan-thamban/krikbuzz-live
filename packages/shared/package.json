@@ -5,6 +5,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
+    "lint": "oxlint -c ../../.oxlintrc.json src",
     "test": "vitest run",
     "test:watch": "vitest"
   },
