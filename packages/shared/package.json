@@ -4,7 +4,9 @@
   "description": "",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "packageManager": "pnpm@10.34.10",
   "private": true,
@@ -17,6 +19,10 @@
     }
   },
   "devDependencies": {
-    "typescript": "~7.1.2"
+    "typescript": "~7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   }
 }
