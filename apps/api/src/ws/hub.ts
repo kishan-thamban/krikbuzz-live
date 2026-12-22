@@ -1,14 +1,16 @@
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
-import type { PrismaClient } from "@krikbuzz/db";
+import { listBallsSince, type PrismaClient } from "@krikbuzz/db";
 import {
   ballStreamEventSchema,
+  getBallEventKey,
   getMatchEventsChannel,
   wsQuerySchema,
   type BallStreamEvent,
 } from "@krikbuzz/shared";
 import type { Redis } from "ioredis";
 import { WebSocket, WebSocketServer } from "ws";
+import { OrderedClientStream } from "./replay.js";
 
 export interface MatchWebSocketHubOptions {
   server: HttpServer;
@@ -17,14 +19,19 @@ export interface MatchWebSocketHubOptions {
   heartbeatIntervalMs?: number;
   maxBufferedAmountBytes?: number;
   maxPayloadBytes?: number;
+  maxBufferSize?: number;
+  gapRetryMs?: number;
+  maxGapRetries?: number;
   onInvalidPayload?: (channel: string, reason: string) => void;
+  /** Optional hook invoked right after Redis subscribe and before DB replay query (used for deterministic race tests). */
+  onBeforeReplayQuery?: (matchId: string, since: number) => Promise<void> | void;
 }
 
 export interface ConnectedClient {
   socket: WebSocket;
   matchId: string;
   since: number;
-  lastSentSeq: number;
+  stream: OrderedClientStream;
   alive: boolean;
 }
 
@@ -38,8 +45,10 @@ function rejectUpgrade(socket: Duplex, statusCode: number, reason: string): void
 
 /**
  * Native WebSocket hub serving `/ws?matchId=<id>&since=<seq>`.
- * Uses a dedicated Redis subscriber connection (separate from command clients)
- * with ref-counted per-match channels (`match:<id>:events`).
+ * - Dedicated Redis subscriber connection with ref-counted per-match channels.
+ * - Subscribe-first replay + bounded buffer + `(matchId, seq)` deduplication.
+ * - Sequence-gap recovery from PostgreSQL with bounded retry.
+ * - Bounded memory via `maxBufferSize` and `maxBufferedAmountBytes` eviction.
  */
 export class MatchWebSocketHub {
   protected readonly wss: WebSocketServer;
@@ -49,7 +58,14 @@ export class MatchWebSocketHub {
   protected readonly rooms = new Map<string, Set<ConnectedClient>>();
   protected readonly subscribedChannels = new Map<string, Promise<void>>();
   protected readonly maxBufferedAmountBytes: number;
+  protected readonly maxBufferSize: number;
+  protected readonly gapRetryMs: number;
+  protected readonly maxGapRetries: number;
   protected readonly onInvalidPayload?: (channel: string, reason: string) => void;
+  protected readonly onBeforeReplayQuery?: (
+    matchId: string,
+    since: number,
+  ) => Promise<void> | void;
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private hasConnectedOnce = false;
@@ -60,7 +76,6 @@ export class MatchWebSocketHub {
     socket: Duplex,
     head: Buffer,
   ) => void;
-
   private readonly redisMessageHandler: (channel: string, message: string) => void;
   private readonly redisReadyHandler: () => void;
 
@@ -69,7 +84,11 @@ export class MatchWebSocketHub {
     this.prisma = options.prisma;
     this.redisSub = options.redisSub;
     this.maxBufferedAmountBytes = options.maxBufferedAmountBytes ?? 1_048_576; // 1 MiB
+    this.maxBufferSize = options.maxBufferSize ?? 500;
+    this.gapRetryMs = options.gapRetryMs ?? 100;
+    this.maxGapRetries = options.maxGapRetries ?? 10;
     this.onInvalidPayload = options.onInvalidPayload;
+    this.onBeforeReplayQuery = options.onBeforeReplayQuery;
 
     this.wss = new WebSocketServer({
       noServer: true,
@@ -213,6 +232,10 @@ export class MatchWebSocketHub {
   }
 
   protected unregisterClient(client: ConnectedClient): void {
+    client.stream.closed = true;
+    client.stream.clearGapTimer();
+    client.stream.clearBuffer();
+
     const room = this.rooms.get(client.matchId);
     if (!room) return;
     room.delete(client);
@@ -226,11 +249,15 @@ export class MatchWebSocketHub {
       socket: ws,
       matchId,
       since,
-      lastSentSeq: since,
+      stream: new OrderedClientStream({
+        matchId,
+        since,
+        maxBufferSize: this.maxBufferSize,
+      }),
       alive: true,
     };
 
-    // Never trust client-supplied messages, identity, or auth claims (read-only stream).
+    // Read-only stream: never trust client-supplied identity, frames, or auth claims.
     ws.on("message", () => {
       // Intentionally ignored.
     });
@@ -245,9 +272,140 @@ export class MatchWebSocketHub {
     });
 
     this.registerClient(client);
-    void this.ensureSubscribed(matchId).catch(() => {
-      this.closeClient(client, 1011, "Subscription unavailable");
-    });
+    void this.startInitialReplay(client);
+  }
+
+  /**
+   * Ordered subscribe-first replay procedure:
+   * 1. Subscribe to Redis match channel and register room buffer FIRST.
+   * 2. Query PostgreSQL for all persisted balls with seq > since ASC.
+   * 3. Deliver replayed balls in strict ascending order.
+   * 4. Drain buffered live events with (matchId, seq) deduplication & gap recovery.
+   * 5. Switch to LIVE only after replay has fully caught up.
+   */
+  private async startInitialReplay(client: ConnectedClient): Promise<void> {
+    client.stream.mode = "REPLAYING";
+    client.stream.replayInFlight = true;
+
+    try {
+      await this.ensureSubscribed(client.matchId);
+    } catch {
+      this.sendErrorAndClose(
+        client,
+        "SUBSCRIPTION_UNAVAILABLE",
+        "Event subscription unavailable. Please reconnect.",
+        1011,
+      );
+      return;
+    }
+
+    if (client.stream.closed || this.closed) return;
+
+    if (this.onBeforeReplayQuery) {
+      await this.onBeforeReplayQuery(client.matchId, client.since);
+    }
+
+    if (client.stream.closed || this.closed) return;
+
+    await this.recoverFromDatabase(client, true);
+  }
+
+  private async recoverFromDatabase(
+    client: ConnectedClient,
+    isInitial: boolean,
+  ): Promise<void> {
+    if (client.stream.closed || this.closed) return;
+    client.stream.mode = "REPLAYING";
+    client.stream.replayInFlight = true;
+    client.stream.clearGapTimer();
+
+    let rows;
+    try {
+      const result = await listBallsSince(
+        this.prisma,
+        client.matchId,
+        client.stream.lastSentSeq,
+      );
+      if (!result.exists) {
+        this.sendErrorAndClose(
+          client,
+          "MATCH_NOT_FOUND",
+          "Match no longer exists.",
+          1008,
+        );
+        return;
+      }
+      rows = result.balls;
+    } catch {
+      this.sendErrorAndClose(
+        client,
+        "REPLAY_FAILED",
+        "Unable to replay missed events. Please reconnect.",
+        1011,
+      );
+      return;
+    } finally {
+      client.stream.replayInFlight = false;
+    }
+
+    if (client.stream.closed || this.closed) return;
+
+    for (const ball of rows) {
+      if (client.stream.hasSeen(ball.seq)) continue;
+      const event: BallStreamEvent = {
+        type: "ball",
+        eventId: getBallEventKey(ball.matchId, ball.seq),
+        ...ball,
+      };
+      if (!this.sendJsonToClient(client, event)) {
+        return;
+      }
+      client.stream.markSent(ball.seq);
+    }
+
+    if (isInitial || client.stream.bufferedCount > 0) {
+      this.drainAndTransition(client);
+    } else {
+      client.stream.gapRetries = 0;
+      client.stream.mode = "LIVE";
+    }
+  }
+
+  private drainAndTransition(client: ConnectedClient): void {
+    const result = client.stream.drainContiguous((evt) =>
+      this.sendJsonToClient(client, evt),
+    );
+    if (result.sendFailed || client.stream.closed || this.closed) {
+      return;
+    }
+
+    if (result.hasGap) {
+      this.scheduleGapRecovery(client);
+      return;
+    }
+
+    client.stream.gapRetries = 0;
+    client.stream.mode = "LIVE";
+  }
+
+  private scheduleGapRecovery(client: ConnectedClient): void {
+    if (client.stream.closed || this.closed) return;
+    if (client.stream.gapRetries >= this.maxGapRetries) {
+      this.sendErrorAndClose(
+        client,
+        "SEQUENCE_GAP",
+        "Sequence gap could not be resolved. Please reconnect.",
+        1011,
+      );
+      return;
+    }
+
+    client.stream.gapRetries += 1;
+    client.stream.clearGapTimer();
+    client.stream.gapRetryTimer = setTimeout(() => {
+      client.stream.gapRetryTimer = null;
+      void this.recoverFromDatabase(client, false);
+    }, this.gapRetryMs);
   }
 
   protected handleRedisMessage(channel: string, rawMessage: string): void {
@@ -261,7 +419,6 @@ export class MatchWebSocketHub {
 
     const validated = ballStreamEventSchema.safeParse(parsedJson);
     if (!validated.success) {
-      // Ignore non-ball or invalid events safely without crashing the hub.
       if (
         typeof parsedJson === "object" &&
         parsedJson !== null &&
@@ -272,11 +429,15 @@ export class MatchWebSocketHub {
       return;
     }
 
-    const event = validated.data;
-    if (channel !== getMatchEventsChannel(event.matchId)) {
+    const rawEvent = validated.data;
+    if (channel !== getMatchEventsChannel(rawEvent.matchId)) {
       this.onInvalidPayload?.(channel, "Channel/matchId mismatch");
       return;
     }
+
+    const event: BallStreamEvent = rawEvent.eventId
+      ? rawEvent
+      : { ...rawEvent, eventId: getBallEventKey(rawEvent.matchId, rawEvent.seq) };
 
     const room = this.rooms.get(event.matchId);
     if (!room || room.size === 0) return;
@@ -290,15 +451,55 @@ export class MatchWebSocketHub {
     client: ConnectedClient,
     event: BallStreamEvent,
   ): void {
-    if (event.seq <= client.lastSentSeq) {
+    if (client.stream.closed || client.stream.hasSeen(event.seq)) {
       return;
     }
-    this.sendJsonToClient(client, event);
-    client.lastSentSeq = event.seq;
+
+    if (client.stream.mode === "REPLAYING") {
+      if (!client.stream.enqueue(event)) {
+        this.sendErrorAndClose(
+          client,
+          "SLOW_CLIENT",
+          "Buffer limit exceeded. Please reconnect from last seq.",
+          1013,
+        );
+        return;
+      }
+
+      if (
+        !client.stream.replayInFlight &&
+        event.seq === client.stream.lastSentSeq + 1
+      ) {
+        this.drainAndTransition(client);
+      }
+      return;
+    }
+
+    // LIVE mode: strictly deliver in-order, else recover gap from PostgreSQL.
+    if (event.seq === client.stream.lastSentSeq + 1) {
+      if (this.sendJsonToClient(client, event)) {
+        client.stream.markSent(event.seq);
+      }
+      return;
+    }
+
+    if (event.seq > client.stream.lastSentSeq + 1) {
+      client.stream.mode = "REPLAYING";
+      if (!client.stream.enqueue(event)) {
+        this.sendErrorAndClose(
+          client,
+          "SLOW_CLIENT",
+          "Buffer limit exceeded. Please reconnect from last seq.",
+          1013,
+        );
+        return;
+      }
+      void this.recoverFromDatabase(client, false);
+    }
   }
 
   protected sendJsonToClient(client: ConnectedClient, payload: unknown): boolean {
-    if (client.socket.readyState !== WebSocket.OPEN) {
+    if (client.stream.closed || client.socket.readyState !== WebSocket.OPEN) {
       return false;
     }
     if (client.socket.bufferedAmount > this.maxBufferedAmountBytes) {
@@ -307,6 +508,18 @@ export class MatchWebSocketHub {
     }
     client.socket.send(JSON.stringify(payload));
     return true;
+  }
+
+  protected sendErrorAndClose(
+    client: ConnectedClient,
+    code: string,
+    message: string,
+    wsCloseCode: number,
+  ): void {
+    if (client.socket.readyState === WebSocket.OPEN) {
+      client.socket.send(JSON.stringify({ type: "error", code, message }));
+    }
+    this.closeClient(client, wsCloseCode, message.slice(0, 120));
   }
 
   protected closeClient(
@@ -323,14 +536,29 @@ export class MatchWebSocketHub {
     }
   }
 
-  protected async handleRedisReconnect(): Promise<void> {
+  /**
+   * On Redis reconnect, resubscribe all active match channels and trigger a
+   * PostgreSQL catch-up replay for every connected client so no balls published
+   * during the Redis outage are missed.
+   */
+  public async handleRedisReconnect(): Promise<void> {
+    if (this.closed) return;
     this.subscribedChannels.clear();
     const matchIds = Array.from(this.rooms.keys());
+
     for (const matchId of matchIds) {
       try {
         await this.ensureSubscribed(matchId);
       } catch {
-        // Leave channel unsubscribed so the next reconnect retries cleanly.
+        continue;
+      }
+
+      const room = this.rooms.get(matchId);
+      if (!room) continue;
+      for (const client of Array.from(room)) {
+        if (!client.stream.closed && !client.stream.replayInFlight) {
+          void this.recoverFromDatabase(client, false);
+        }
       }
     }
   }
@@ -366,6 +594,9 @@ export class MatchWebSocketHub {
 
     for (const room of this.rooms.values()) {
       for (const client of Array.from(room)) {
+        client.stream.closed = true;
+        client.stream.clearGapTimer();
+        client.stream.clearBuffer();
         if (
           client.socket.readyState === WebSocket.OPEN ||
           client.socket.readyState === WebSocket.CONNECTING
