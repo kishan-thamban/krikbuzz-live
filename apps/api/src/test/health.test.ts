@@ -1,16 +1,107 @@
-﻿import { describe, expect, it } from "vitest";
+﻿import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
-import app from "../app.js";
+import { createApp } from "../app.js";
+import { createTestContext, type TestContext } from "./clients.js";
 
-describe("GET /api/health", () => {
-  it("returns service health status", async () => {
+describe("health endpoints", () => {
+  let ctx: TestContext;
+
+  beforeAll(() => {
+    ctx = createTestContext();
+  });
+
+  afterAll(async () => {
+    await ctx.cleanup();
+  });
+
+  it("GET /api/health returns exact liveness payload { status: 'ok' }", async () => {
+    const app = createApp({
+      env: ctx.env,
+      prisma: ctx.prisma,
+      redis: ctx.redis,
+    });
+
     const response = await request(app).get("/api/health");
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ status: "ok" });
+  });
 
+  it("GET /api/health stays 200 even when downstream dependencies fail", async () => {
+    const failingPrisma = {
+      ...ctx.prisma,
+      $queryRaw: vi.fn().mockRejectedValue(new Error("DB down")),
+    } as unknown as typeof ctx.prisma;
+    const failingRedis = {
+      ...ctx.redis,
+      ping: vi.fn().mockRejectedValue(new Error("Redis down")),
+    } as unknown as typeof ctx.redis;
+
+    const app = createApp({
+      env: ctx.env,
+      prisma: failingPrisma,
+      redis: failingRedis,
+    });
+
+    const liveness = await request(app).get("/api/health");
+    expect(liveness.status).toBe(200);
+    expect(liveness.body).toEqual({ status: "ok" });
+  });
+
+  it("GET /api/health/details reports healthy database and redis", async () => {
+    const app = createApp({
+      env: ctx.env,
+      prisma: ctx.prisma,
+      redis: ctx.redis,
+    });
+
+    const response = await request(app).get("/api/health/details");
     expect(response.status).toBe(200);
     expect(response.body).toEqual({
       status: "ok",
       database: "connected",
       redis: "connected",
+    });
+  });
+
+  it("GET /api/health/details returns 503 when database is unavailable", async () => {
+    const failingPrisma = {
+      ...ctx.prisma,
+      $queryRaw: vi.fn().mockRejectedValue(new Error("DB down")),
+    } as unknown as typeof ctx.prisma;
+
+    const app = createApp({
+      env: ctx.env,
+      prisma: failingPrisma,
+      redis: ctx.redis,
+    });
+
+    const response = await request(app).get("/api/health/details");
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({
+      status: "error",
+      database: "disconnected",
+      redis: "connected",
+    });
+  });
+
+  it("GET /api/health/details returns 503 when redis is unavailable", async () => {
+    const failingRedis = {
+      ...ctx.redis,
+      ping: vi.fn().mockRejectedValue(new Error("Redis down")),
+    } as unknown as typeof ctx.redis;
+
+    const app = createApp({
+      env: ctx.env,
+      prisma: ctx.prisma,
+      redis: failingRedis,
+    });
+
+    const response = await request(app).get("/api/health/details");
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({
+      status: "error",
+      database: "connected",
+      redis: "disconnected",
     });
   });
 });
