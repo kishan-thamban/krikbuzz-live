@@ -5,6 +5,18 @@ export {
   type LockedMatchRow,
 } from "./matchLock.js";
 export {
+  appendNextBall,
+  getMatchWithScore,
+  listBallsSince,
+  listMatchesWithScores,
+  MatchCompletedError,
+  MatchNotFoundError,
+  toBallEvent,
+  type AppendDeliveryOptions,
+  type AppendDeliveryResult,
+  type MatchScoreboardView,
+} from "./balls.js";
+export {
   PrismaClient,
   Prisma,
   MatchStatus,

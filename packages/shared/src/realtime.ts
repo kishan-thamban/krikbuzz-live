@@ -1,0 +1,18 @@
+export const OUTBOX_EVENT_TYPES = {
+  BALL_COMMITTED: "BALL_COMMITTED",
+  COMMENTARY_UPDATED: "COMMENTARY_UPDATED",
+  CHAT_APPROVED: "CHAT_APPROVED",
+  PREDICTIONS_SETTLED: "PREDICTIONS_SETTLED",
+} as const;
+
+export type OutboxEventType =
+  (typeof OUTBOX_EVENT_TYPES)[keyof typeof OUTBOX_EVENT_TYPES];
+
+/**
+ * Canonical Redis pub/sub channel consumed by Phase 3 WebSocket hubs.
+ */
+export function getMatchEventsChannel(matchId: string): string {
+  return `match:${matchId}:events`;
+}
+
+export const MATCH_EVENTS_PATTERN = "match:*:events";

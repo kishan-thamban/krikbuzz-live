@@ -62,8 +62,28 @@ export const askRequestSchema = z.object({
 
 export const dismissalTypeSchema = z.enum(DISMISSAL_TYPES);
 
+export const matchIdParamSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+});
+
+export const simulateRequestSchema = z
+  .object({
+    runs: z.number().int().min(0).max(12).optional(),
+    wideRuns: z.number().int().min(0).max(10).optional(),
+    noBallRuns: z.number().int().min(0).max(5).optional(),
+    byeRuns: z.number().int().min(0).max(10).optional(),
+    legByeRuns: z.number().int().min(0).max(10).optional(),
+    penaltyRuns: z.number().int().min(0).max(10).optional(),
+    wicket: z.boolean().optional(),
+    dismissalType: dismissalTypeSchema.nullable().optional(),
+    dismissedBatter: z.string().trim().min(1).max(100).nullable().optional(),
+    autoLoop: z.boolean().optional(),
+  })
+  .optional();
+
 export type SignupRequest = z.infer<typeof signupRequestSchema>;
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
 export type PredictionRequest = z.infer<typeof predictionRequestSchema>;
 export type ChatRequest = z.infer<typeof chatRequestSchema>;
 export type AskRequest = z.infer<typeof askRequestSchema>;
+export type SimulateRequest = z.infer<typeof simulateRequestSchema>;

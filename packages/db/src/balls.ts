@@ -1,0 +1,329 @@
+import {
+  dbToMatchStatus,
+  deriveMatchState,
+  finalizeAndValidateDelivery,
+  generateSimulatedDelivery,
+  OUTBOX_EVENT_TYPES,
+  type BallEvent,
+  type DeliveryDraft,
+  type DerivedMatchState,
+  type Innings,
+  type InningsScore,
+  type MatchSummary,
+} from "@krikbuzz/shared";
+import {
+  MatchStatus,
+  OutboxStatus,
+  type Ball,
+  type DismissalType,
+  type Match,
+  type Prisma,
+  type PrismaClient,
+} from "./generated/prisma/client.js";
+import { advanceMatchNextSeq, lockMatchRow } from "./matchLock.js";
+
+export function toBallEvent(ball: Ball): BallEvent {
+  return {
+    id: ball.id,
+    matchId: ball.matchId,
+    seq: ball.seq,
+    cycle: ball.cycle,
+    innings: ball.innings as Innings,
+    over: ball.over,
+    ball: ball.ball,
+    battingTeam: ball.battingTeam,
+    bowlingTeam: ball.bowlingTeam,
+    batter: ball.batter,
+    bowler: ball.bowler,
+    runs: ball.runs,
+    wideRuns: ball.wideRuns,
+    noBallRuns: ball.noBallRuns,
+    byeRuns: ball.byeRuns,
+    legByeRuns: ball.legByeRuns,
+    penaltyRuns: ball.penaltyRuns,
+    extras: ball.extras,
+    totalRuns: ball.totalRuns,
+    wicket: ball.wicket,
+    dismissalType: ball.dismissalType ?? null,
+    dismissedBatter: ball.dismissedBatter ?? null,
+    legalBall: ball.legalBall,
+    commentary: ball.commentary ?? null,
+    commentaryAt: ball.commentaryAt ? ball.commentaryAt.toISOString() : null,
+    timestamp: ball.timestamp.toISOString(),
+  };
+}
+
+export interface MatchScoreboardView extends MatchSummary {
+  competition: string | null;
+  startTime: string | null;
+  currentInnings: Innings;
+  target: number | null;
+  innings1: InningsScore;
+  innings2: InningsScore;
+  battingTeam: string;
+  bowlingTeam: string;
+  striker: string;
+  nonStriker: string;
+  bowler: string;
+  lastSeq: number;
+}
+
+function toMatchScoreboardView(
+  match: Match,
+  state: DerivedMatchState,
+): MatchScoreboardView {
+  return {
+    id: match.id,
+    name: match.name,
+    status: dbToMatchStatus(match.status),
+    teamA: match.teamA,
+    teamB: match.teamB,
+    oversLimit: match.oversLimit,
+    cycle: match.cycle,
+    nextSeq: match.nextSeq,
+    competition: match.competition ?? null,
+    startTime: match.startTime ? match.startTime.toISOString() : null,
+    currentInnings: state.innings,
+    target: state.target,
+    innings1: state.innings1,
+    innings2: state.innings2,
+    battingTeam: state.battingTeam,
+    bowlingTeam: state.bowlingTeam,
+    striker: state.striker,
+    nonStriker: state.nonStriker,
+    bowler: state.bowler,
+    lastSeq: Math.max(0, match.nextSeq - 1),
+  };
+}
+
+export async function listMatchesWithScores(
+  prisma: PrismaClient,
+): Promise<MatchScoreboardView[]> {
+  const matches = await prisma.match.findMany({
+    orderBy: [{ status: "asc" }, { createdAt: "asc" }],
+  });
+
+  const views: MatchScoreboardView[] = [];
+  for (const match of matches) {
+    const balls = await prisma.ball.findMany({
+      where: { matchId: match.id, cycle: match.cycle },
+      orderBy: { seq: "asc" },
+    });
+    const state = deriveMatchState({
+      cycle: match.cycle,
+      oversLimit: match.oversLimit,
+      teamA: match.teamA,
+      teamB: match.teamB,
+      status: dbToMatchStatus(match.status),
+      ballsInCycle: balls.map(toBallEvent),
+      autoLoop: false,
+    });
+    views.push(toMatchScoreboardView(match, state));
+  }
+  return views;
+}
+
+export async function getMatchWithScore(
+  prisma: PrismaClient,
+  matchId: string,
+): Promise<MatchScoreboardView | null> {
+  const match = await prisma.match.findUnique({ where: { id: matchId } });
+  if (!match) return null;
+
+  const balls = await prisma.ball.findMany({
+    where: { matchId: match.id, cycle: match.cycle },
+    orderBy: { seq: "asc" },
+  });
+  const state = deriveMatchState({
+    cycle: match.cycle,
+    oversLimit: match.oversLimit,
+    teamA: match.teamA,
+    teamB: match.teamB,
+    status: dbToMatchStatus(match.status),
+    ballsInCycle: balls.map(toBallEvent),
+    autoLoop: false,
+  });
+  return toMatchScoreboardView(match, state);
+}
+
+export async function listBallsSince(
+  prisma: PrismaClient,
+  matchId: string,
+  sinceSeq: number,
+): Promise<{ exists: boolean; balls: BallEvent[] }> {
+  const match = await prisma.match.findUnique({
+    where: { id: matchId },
+    select: { id: true },
+  });
+  if (!match) {
+    return { exists: false, balls: [] };
+  }
+
+  const rows = await prisma.ball.findMany({
+    where: { matchId, seq: { gt: sinceSeq } },
+    orderBy: { seq: "asc" },
+  });
+  return { exists: true, balls: rows.map(toBallEvent) };
+}
+
+export class MatchNotFoundError extends Error {
+  constructor(matchId: string) {
+    super(`Match not found: ${matchId}`);
+    this.name = "MatchNotFoundError";
+  }
+}
+
+export class MatchCompletedError extends Error {
+  constructor(matchId: string) {
+    super(`Match is already completed: ${matchId}`);
+    this.name = "MatchCompletedError";
+  }
+}
+
+export interface AppendDeliveryOptions {
+  matchId: string;
+  autoLoop: boolean;
+  /** Optional explicit draft (validated via shared cricket rules); otherwise generated. */
+  draft?: DeliveryDraft;
+  rng?: () => number;
+}
+
+export interface AppendDeliveryResult {
+  ball: BallEvent;
+  outboxEventId: string;
+  scoreboard: MatchScoreboardView;
+}
+
+/**
+ * Atomically locks the Match row, derives state strictly from persisted balls,
+ * validates the delivery, inserts Ball + OutboxEvent (BALL_COMMITTED), and
+ * advances Match.nextSeq (and Match.cycle / status if applicable) in ONE transaction.
+ * Any failure rolls back everything so no sequence number is ever consumed.
+ */
+export async function appendNextBall(
+  prisma: PrismaClient,
+  options: AppendDeliveryOptions,
+): Promise<AppendDeliveryResult> {
+  return prisma.$transaction(async (tx) => {
+    const locked = await lockMatchRow(tx, options.matchId).catch(() => {
+      throw new MatchNotFoundError(options.matchId);
+    });
+
+    const matchMeta = await tx.match.findUnique({
+      where: { id: options.matchId },
+    });
+    if (!matchMeta) {
+      throw new MatchNotFoundError(options.matchId);
+    }
+
+    const ballsInCycle = await tx.ball.findMany({
+      where: { matchId: options.matchId, cycle: locked.cycle },
+      orderBy: { seq: "asc" },
+    });
+
+    const preState = deriveMatchState({
+      cycle: locked.cycle,
+      oversLimit: locked.oversLimit,
+      teamA: matchMeta.teamA,
+      teamB: matchMeta.teamB,
+      status: dbToMatchStatus(locked.status),
+      ballsInCycle: ballsInCycle.map(toBallEvent),
+      autoLoop: options.autoLoop,
+    });
+
+    if (preState.isCycleComplete && !options.autoLoop) {
+      throw new MatchCompletedError(options.matchId);
+    }
+
+    const seq = locked.nextSeq;
+    const draft =
+      options.draft ?? generateSimulatedDelivery(preState, options.rng);
+
+    const { extras, totalRuns, legalBall } = finalizeAndValidateDelivery({
+      seq,
+      state: preState,
+      draft,
+    });
+
+    const createdBall = await tx.ball.create({
+      data: {
+        matchId: options.matchId,
+        seq,
+        cycle: preState.cycle,
+        innings: preState.innings,
+        over: preState.over,
+        ball: preState.nextBallPosition,
+        battingTeam: preState.battingTeam,
+        bowlingTeam: preState.bowlingTeam,
+        batter: preState.striker,
+        bowler: preState.bowler,
+        runs: draft.runs,
+        wideRuns: draft.wideRuns,
+        noBallRuns: draft.noBallRuns,
+        byeRuns: draft.byeRuns,
+        legByeRuns: draft.legByeRuns,
+        penaltyRuns: draft.penaltyRuns,
+        extras,
+        totalRuns,
+        wicket: draft.wicket,
+        dismissalType: (draft.dismissalType as DismissalType | null) ?? null,
+        dismissedBatter: draft.dismissedBatter ?? null,
+        legalBall,
+      },
+    });
+
+    const ballEvent = toBallEvent(createdBall);
+
+    // Insert OutboxEvent atomically in the exact same transaction as Ball.
+    const outboxEvent = await tx.outboxEvent.create({
+      data: {
+        matchId: options.matchId,
+        eventType: OUTBOX_EVENT_TYPES.BALL_COMMITTED,
+        aggregateId: createdBall.id,
+        seq,
+        payload: {
+          type: "ball",
+          ...ballEvent,
+        } as unknown as Prisma.InputJsonValue,
+        status: OutboxStatus.PENDING,
+        attempts: 0,
+      },
+      select: { id: true },
+    });
+
+    const updatedCycleBalls = preState.shouldStartNewCycle
+      ? [ballEvent]
+      : [...ballsInCycle.map(toBallEvent), ballEvent];
+
+    const postState = deriveMatchState({
+      cycle: preState.cycle,
+      oversLimit: locked.oversLimit,
+      teamA: matchMeta.teamA,
+      teamB: matchMeta.teamB,
+      status: dbToMatchStatus(locked.status),
+      ballsInCycle: updatedCycleBalls,
+      autoLoop: false,
+    });
+
+    const nextDbStatus =
+      postState.isCycleComplete && !options.autoLoop
+        ? MatchStatus.COMPLETED
+        : MatchStatus.LIVE;
+
+    await advanceMatchNextSeq(tx, options.matchId, seq);
+
+    const updatedMatch = await tx.match.update({
+      where: { id: options.matchId },
+      data: {
+        cycle: preState.cycle,
+        status: nextDbStatus,
+      },
+    });
+
+    return {
+      ball: ballEvent,
+      outboxEventId: outboxEvent.id,
+      scoreboard: toMatchScoreboardView(updatedMatch, postState),
+    };
+  });
+}

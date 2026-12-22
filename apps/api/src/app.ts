@@ -9,6 +9,7 @@ import { createJwtHelpers } from "./lib/jwt.js";
 import { createErrorHandler, notFoundHandler } from "./middleware/errorHandler.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createHealthRouter } from "./routes/health.js";
+import { createMatchesRouter } from "./routes/matches.js";
 
 export interface AppDependencies {
   env: AppEnv;
@@ -54,6 +55,7 @@ export function createApp(deps: AppDependencies): Express {
       env: deps.env,
     }),
   );
+  app.use(createMatchesRouter({ prisma: deps.prisma, jwt }));
 
   app.use(notFoundHandler);
   app.use(createErrorHandler(deps.env));
