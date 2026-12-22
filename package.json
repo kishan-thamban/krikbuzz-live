@@ -1,0 +1,15 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@10.34.10",
+  "scripts": {
+    "dev:web": "pnpm --filter web dev",
+    "dev:api": "pnpm --filter @krikbuzz/api dev",
+    "dev:worker": "pnpm --filter @krikbuzz/worker dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter web test && pnpm --filter @krikbuzz/api test",
+    "lint": "pnpm --filter web lint"
+  }
+}
