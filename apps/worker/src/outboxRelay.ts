@@ -110,6 +110,20 @@ export class OutboxRelay {
         });
         if (!marked) {
           stats.staleLeaseIgnored += 1;
+        } else if (fence.attempts >= this.maxAttempts) {
+          // Structured operational log for permanently FAILED events (never discarded).
+          console.error(
+            JSON.stringify({
+              level: "error",
+              event: "outbox_event_failed",
+              outboxId: event.id,
+              matchId: event.matchId,
+              eventType: event.eventType,
+              seq: event.seq,
+              attempts: event.attempts,
+              lastError: message.slice(0, 1000),
+            }),
+          );
         }
       } catch (markErr) {
         this.onError?.(markErr, event);

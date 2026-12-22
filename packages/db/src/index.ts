@@ -19,11 +19,13 @@ export {
 export {
   claimBallOutboxEvents,
   claimNonBallOutboxEvents,
+  listFailedOutboxEvents,
   markOutboxFailed,
   markOutboxPublished,
   prunePublishedOutboxEvents,
   type ClaimedOutboxEvent,
   type ClaimOutboxOptions,
+  type FailedOutboxEventView,
   type MarkFailedOptions,
   type OutboxFence,
 } from "./outbox.js";

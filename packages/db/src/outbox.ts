@@ -206,6 +206,56 @@ export async function markOutboxFailed(
   return updated === 1;
 }
 
+export interface FailedOutboxEventView {
+  id: string;
+  matchId: string;
+  eventType: string;
+  seq: number | null;
+  attempts: number;
+  lastError: string | null;
+  availableAt: string;
+  createdAt: string;
+}
+
+/**
+ * Non-destructive operational inspection of permanently FAILED outbox events.
+ */
+export async function listFailedOutboxEvents(
+  prisma: PrismaClient,
+  options: { matchId?: string; limit?: number } = {},
+): Promise<FailedOutboxEventView[]> {
+  const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+  const rows = await prisma.outboxEvent.findMany({
+    where: {
+      status: "FAILED",
+      ...(options.matchId ? { matchId: options.matchId } : {}),
+    },
+    orderBy: [{ matchId: "asc" }, { seq: "asc" }, { createdAt: "asc" }],
+    take: limit,
+    select: {
+      id: true,
+      matchId: true,
+      eventType: true,
+      seq: true,
+      attempts: true,
+      lastError: true,
+      availableAt: true,
+      createdAt: true,
+    },
+  });
+
+  return rows.map((row) => ({
+    id: row.id,
+    matchId: row.matchId,
+    eventType: row.eventType,
+    seq: row.seq,
+    attempts: row.attempts,
+    lastError: row.lastError,
+    availableAt: row.availableAt.toISOString(),
+    createdAt: row.createdAt.toISOString(),
+  }));
+}
+
 /**
  * Safe batched retention cleanup.
  * Deletes ONLY published events past retention with no active lease.
