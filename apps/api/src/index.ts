@@ -2,16 +2,28 @@
 import { createPrismaClient } from "./lib/prisma.js";
 import { createRedisClient } from "./lib/redis.js";
 import { createApp } from "./app.js";
+import { MatchWebSocketHub } from "./ws/hub.js";
 
 function main(): void {
   // Validate environment BEFORE initializing database or Redis clients.
   const env = loadEnv();
   const prisma = createPrismaClient(env.databaseUrl);
   const redis = createRedisClient(env.redisUrl);
+  // Dedicated Redis subscriber connection (separate from command client).
+  const redisSub = createRedisClient(env.redisUrl);
   const app = createApp({ env, prisma, redis });
 
   const server = app.listen(env.port, () => {
     console.log(`Krikbuzz Live API running at http://localhost:${env.port}`);
+  });
+
+  const wsHub = new MatchWebSocketHub({
+    server,
+    prisma,
+    redisSub,
+    onInvalidPayload: (channel, reason) => {
+      console.warn(`[ws] ignored invalid payload on ${channel}: ${reason}`);
+    },
   });
 
   let shuttingDown = false;
@@ -20,7 +32,18 @@ function main(): void {
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
 
+    try {
+      await wsHub.close();
+    } catch (err) {
+      console.error("Error closing WebSocket hub:", err);
+    }
+
     server.close(async () => {
+      try {
+        await redisSub.quit();
+      } catch (err) {
+        console.error("Error closing Redis subscriber:", err);
+      }
       try {
         await redis.quit();
       } catch (err) {
