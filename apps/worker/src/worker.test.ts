@@ -1,0 +1,456 @@
+import { config as loadDotenv } from "dotenv";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  appendNextBall,
+  claimBallOutboxEvents,
+  claimNonBallOutboxEvents,
+  createPrismaClient,
+  markOutboxFailed,
+  markOutboxPublished,
+  MatchStatus,
+  OutboxStatus,
+  prunePublishedOutboxEvents,
+  type PrismaClient,
+} from "@krikbuzz/db";
+import { getMatchEventsChannel } from "@krikbuzz/shared";
+import { Redis } from "ioredis";
+import { OutboxRelay } from "./outboxRelay.js";
+import { DemoMatchSimulator } from "./simulator.js";
+
+function assertIsolatedTestEnv(): { dbUrl: string; redisUrl: string } {
+  loadDotenv({ override: false });
+  if (process.env["NODE_ENV"] !== "test") {
+    throw new Error('NODE_ENV must be "test"');
+  }
+  const dbUrl = process.env["TEST_DATABASE_URL"];
+  const redisUrl = process.env["TEST_REDIS_URL"];
+  if (!dbUrl || !redisUrl) {
+    throw new Error("TEST_DATABASE_URL and TEST_REDIS_URL are required");
+  }
+  const dbName = new URL(dbUrl).pathname.replace(/^\//, "").split("?")[0] ?? "";
+  if (!dbName.endsWith("_test")) {
+    throw new Error(`TEST_DATABASE_URL db "${dbName}" must end with "_test"`);
+  }
+  if (process.env["DATABASE_URL"] && process.env["DATABASE_URL"] === dbUrl) {
+    throw new Error("TEST_DATABASE_URL must differ from DATABASE_URL");
+  }
+  if (process.env["REDIS_URL"]) {
+    const devR = new URL(process.env["REDIS_URL"]);
+    const testR = new URL(redisUrl);
+    const devId = `${devR.hostname}:${devR.port || "6379"}/${devR.pathname.replace(/^\//, "") || "0"}`;
+    const testId = `${testR.hostname}:${testR.port || "6379"}/${testR.pathname.replace(/^\//, "") || "0"}`;
+    if (devId === testId) {
+      throw new Error("TEST_REDIS_URL must be isolated from REDIS_URL");
+    }
+  }
+  return { dbUrl, redisUrl };
+}
+
+describe("demo simulator and transactional outbox relay", () => {
+  let prisma: PrismaClient;
+  let redis: Redis;
+  let redisSub: Redis;
+  const matchId = "demo";
+
+  beforeAll(() => {
+    const { dbUrl, redisUrl } = assertIsolatedTestEnv();
+    prisma = createPrismaClient(dbUrl);
+    redis = new Redis(redisUrl, { maxRetriesPerRequest: 2 });
+    redisSub = new Redis(redisUrl, { maxRetriesPerRequest: 2 });
+  });
+
+  beforeEach(async () => {
+    await prisma.outboxEvent.deleteMany({});
+    await prisma.ball.deleteMany({});
+    await prisma.match.deleteMany({});
+    await redis.flushdb();
+  });
+
+  afterAll(async () => {
+    await redisSub.quit();
+    await redis.quit();
+    await prisma.$disconnect();
+  });
+
+  it("resumes simulator from PostgreSQL state across restarts without resetting nextSeq", async () => {
+    const sim1 = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 1000,
+      lockTtlMs: 5000,
+      ownerId: "worker-1",
+      rng: () => 0.1,
+    });
+
+    const b1 = await sim1.tick();
+    const b2 = await sim1.tick();
+    const b3 = await sim1.tick();
+    await sim1.stop();
+
+    expect([b1?.ball.seq, b2?.ball.seq, b3?.ball.seq]).toEqual([1, 2, 3]);
+
+    // Brand-new simulator instance simulates full worker process restart
+    const sim2 = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 1000,
+      lockTtlMs: 5000,
+      ownerId: "worker-2",
+      rng: () => 0.1,
+    });
+    const b4 = await sim2.tick();
+    await sim2.stop();
+
+    expect(b4?.ball.seq).toBe(4);
+    expect(b4?.ball.cycle).toBe(1);
+    expect(await prisma.ball.count({ where: { matchId } })).toBe(4);
+  });
+
+  it("prevents duplicate simulator instances via Redis leader lock and fails over cleanly", async () => {
+    const sim1 = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 1000,
+      lockTtlMs: 5000,
+      ownerId: "leader-1",
+      rng: () => 0.1,
+    });
+    const sim2 = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 1000,
+      lockTtlMs: 5000,
+      ownerId: "standby-2",
+      rng: () => 0.1,
+    });
+
+    const first = await sim1.tick();
+    const blocked = await sim2.tick();
+    expect(first?.ball.seq).toBe(1);
+    expect(blocked).toBeNull();
+    expect(sim1.leader).toBe(true);
+    expect(sim2.leader).toBe(false);
+
+    // Stop leader -> standby acquires lock and continues at seq 2
+    await sim1.stop();
+    const takeover = await sim2.tick();
+    expect(takeover?.ball.seq).toBe(2);
+    expect(sim2.leader).toBe(true);
+    await sim2.stop();
+    expect(sim2.leader).toBe(false);
+  });
+
+  it("prevents duplicate claims across simultaneous relay workers", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    const [claimA, claimB] = await Promise.all([
+      claimBallOutboxEvents(prisma, {
+        workerId: "relay-a",
+        leaseSeconds: 30,
+        limit: 10,
+      }),
+      claimBallOutboxEvents(prisma, {
+        workerId: "relay-b",
+        leaseSeconds: 30,
+        limit: 10,
+      }),
+    ]);
+
+    const totalClaims = claimA.length + claimB.length;
+    expect(totalClaims).toBe(1);
+    const claimed = [...claimA, ...claimB][0]!;
+    expect(claimed.seq).toBe(1);
+  });
+
+  it("recovers expired leases and fences stale workers from overwriting newer state", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    const [claimA] = await claimBallOutboxEvents(prisma, {
+      workerId: "worker-a",
+      leaseSeconds: 30,
+      limit: 5,
+    });
+    expect(claimA?.attempts).toBe(1);
+
+    // Simulate worker-a crash -> lease expires
+    await prisma.outboxEvent.update({
+      where: { id: claimA!.id },
+      data: { leaseExpiresAt: new Date(Date.now() - 5000) },
+    });
+
+    const [claimB] = await claimBallOutboxEvents(prisma, {
+      workerId: "worker-b",
+      leaseSeconds: 30,
+      limit: 5,
+    });
+    expect(claimB?.leaseOwner).toBe("worker-b");
+    expect(claimB?.attempts).toBe(2);
+
+    // Stale worker-a tries to publish/fail -> MUST update 0 rows!
+    const stalePublish = await markOutboxPublished(prisma, {
+      id: claimA!.id,
+      leaseOwner: claimA!.leaseOwner,
+      attempts: claimA!.attempts,
+    });
+    const staleFail = await markOutboxFailed(
+      prisma,
+      {
+        id: claimA!.id,
+        leaseOwner: claimA!.leaseOwner,
+        attempts: claimA!.attempts,
+      },
+      { errorMessage: "stale error", maxAttempts: 5, baseBackoffMs: 100 },
+    );
+    expect(stalePublish).toBe(false);
+    expect(staleFail).toBe(false);
+
+    // Current lease holder worker-b succeeds cleanly
+    const validPublish = await markOutboxPublished(prisma, {
+      id: claimB!.id,
+      leaseOwner: claimB!.leaseOwner,
+      attempts: claimB!.attempts,
+    });
+    expect(validPublish).toBe(true);
+  });
+
+  it("blocks later ball seq events while an earlier seq fails, yet publishes non-ball events", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    const ball1 = await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    // Non-ball event (seq IS NULL) must NOT be blocked by ball seq 1 failure
+    await prisma.outboxEvent.create({
+      data: {
+        matchId,
+        eventType: "CHAT_APPROVED",
+        aggregateId: "chat-1",
+        seq: null,
+        payload: { type: "chat", text: "Hello!" },
+        status: OutboxStatus.PENDING,
+      },
+    });
+
+    const publishedPayloads: string[] = [];
+    const flakyRedis = {
+      async publish(_channel: string, message: string): Promise<number> {
+        const parsed = JSON.parse(message) as { type: string; seq?: number };
+        if (parsed.type === "ball" && parsed.seq === 1) {
+          throw new Error("Transient Redis outage for seq 1");
+        }
+        publishedPayloads.push(message);
+        return 1;
+      },
+    };
+
+    const relay = new OutboxRelay({
+      prisma,
+      redis: flakyRedis,
+      maxAttempts: 2,
+      baseBackoffMs: 10,
+      pollIntervalMs: 50,
+    });
+
+    // Attempt 1 fails -> seq 1 back to PENDING with backoff; seq 2 NOT published; chat IS published!
+    await relay.tick();
+    const seq1After1 = await prisma.outboxEvent.findUnique({
+      where: { id: ball1.outboxEventId },
+    });
+    expect(seq1After1?.status).toBe(OutboxStatus.PENDING);
+    expect(seq1After1?.attempts).toBe(1);
+    expect(publishedPayloads).toHaveLength(1);
+    expect(JSON.parse(publishedPayloads[0]!).type).toBe("chat");
+
+    // Force backoff elapsed -> attempt 2 exhausts maxAttempts -> seq 1 becomes FAILED
+    await prisma.outboxEvent.update({
+      where: { id: ball1.outboxEventId },
+      data: { availableAt: new Date(Date.now() - 1000) },
+    });
+    await relay.tick();
+
+    const seq1Failed = await prisma.outboxEvent.findUnique({
+      where: { id: ball1.outboxEventId },
+    });
+    expect(seq1Failed?.status).toBe(OutboxStatus.FAILED);
+
+    // Next tick: seq 2 MUST still remain PENDING & blocked behind FAILED seq 1!
+    const blockedClaim = await claimBallOutboxEvents(prisma, {
+      workerId: "checker",
+      leaseSeconds: 30,
+      limit: 10,
+    });
+    expect(blockedClaim).toHaveLength(0);
+
+    // Verify independent non-ball claimer returns empty since chat was already published
+    expect(
+      await claimNonBallOutboxEvents(prisma, {
+        workerId: "checker",
+        leaseSeconds: 30,
+        limit: 10,
+      }),
+    ).toHaveLength(0);
+  });
+
+  it("publishes events to Redis channel in strict seq order and marks PUBLISHED only after publish", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    const channel = getMatchEventsChannel(matchId);
+    const received: Array<{ type: string; seq: number }> = [];
+    await redisSub.subscribe(channel);
+    redisSub.on("message", (_ch, msg) => {
+      received.push(JSON.parse(msg) as { type: string; seq: number });
+    });
+
+    const relay = new OutboxRelay({
+      prisma,
+      redis,
+      pollIntervalMs: 50,
+    });
+
+    await relay.tick(); // Publishes seq 1
+    await relay.tick(); // Publishes seq 2
+
+    await new Promise((r) => setTimeout(r, 100));
+    expect(received.map((e) => e.seq)).toEqual([1, 2]);
+    expect(received.every((e) => e.type === "ball")).toBe(true);
+
+    const remaining = await prisma.outboxEvent.count({
+      where: { matchId, status: { not: OutboxStatus.PUBLISHED } },
+    });
+    expect(remaining).toBe(0);
+    await redisSub.unsubscribe(channel);
+  });
+
+  it("never prunes PENDING, PROCESSING, FAILED, or recent PUBLISHED outbox events", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+    await prisma.outboxEvent.createMany({
+      data: [
+        {
+          matchId,
+          eventType: "BALL_COMMITTED",
+          aggregateId: "b1",
+          seq: 1,
+          payload: {},
+          status: OutboxStatus.PUBLISHED,
+          publishedAt: tenDaysAgo,
+        },
+        {
+          matchId,
+          eventType: "BALL_COMMITTED",
+          aggregateId: "b2",
+          seq: 2,
+          payload: {},
+          status: OutboxStatus.PUBLISHED,
+          publishedAt: oneDayAgo,
+        },
+        {
+          matchId,
+          eventType: "BALL_COMMITTED",
+          aggregateId: "b3",
+          seq: 3,
+          payload: {},
+          status: OutboxStatus.PENDING,
+          createdAt: tenDaysAgo,
+        },
+        {
+          matchId,
+          eventType: "BALL_COMMITTED",
+          aggregateId: "b4",
+          seq: 4,
+          payload: {},
+          status: OutboxStatus.FAILED,
+          createdAt: tenDaysAgo,
+        },
+        {
+          matchId,
+          eventType: "BALL_COMMITTED",
+          aggregateId: "b5",
+          seq: 5,
+          payload: {},
+          status: OutboxStatus.PROCESSING,
+          leaseOwner: "active-worker",
+          leaseExpiresAt: new Date(Date.now() + 60_000),
+          createdAt: tenDaysAgo,
+        },
+      ],
+    });
+
+    const deleted = await prunePublishedOutboxEvents(prisma, {
+      retentionDays: 7,
+      batchSize: 1000,
+    });
+    expect(deleted).toBe(1);
+
+    const remainingSeqs = (
+      await prisma.outboxEvent.findMany({ orderBy: { seq: "asc" } })
+    ).map((r) => r.seq);
+    expect(remainingSeqs).toEqual([2, 3, 4, 5]);
+  });
+});

@@ -1,0 +1,276 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import request from "supertest";
+import {
+  appendNextBall,
+  DismissalType,
+  MatchStatus,
+  OutboxStatus,
+  UserRole,
+} from "@krikbuzz/db";
+import { createApp } from "../app.js";
+import { createJwtHelpers } from "../lib/jwt.js";
+import { hashPassword } from "../lib/password.js";
+import { createTestContext, type TestContext } from "./clients.js";
+
+describe("match APIs, scoring, sequencing, and rollback", () => {
+  let ctx: TestContext;
+  let adminToken: string;
+  let fanToken: string;
+
+  beforeAll(() => {
+    ctx = createTestContext();
+  });
+
+  beforeEach(async () => {
+    await ctx.prisma.outboxEvent.deleteMany({});
+    await ctx.prisma.ball.deleteMany({});
+    await ctx.prisma.match.deleteMany({});
+    await ctx.prisma.user.deleteMany({});
+    await ctx.redis.flushdb();
+
+    await ctx.prisma.match.create({
+      data: {
+        id: "demo",
+        name: "IND vs AUS — Live Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        externalId: "demo",
+        oversLimit: 1,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+
+    const jwtHelpers = createJwtHelpers(ctx.env);
+    const admin = await ctx.prisma.user.create({
+      data: {
+        email: "admin@test.local",
+        name: "Admin",
+        passwordHash: await hashPassword("AdminPassword123!"),
+        role: UserRole.ADMIN,
+      },
+    });
+    const fan = await ctx.prisma.user.create({
+      data: {
+        email: "fan@test.local",
+        name: "Fan",
+        passwordHash: await hashPassword("FanPassword123!"),
+        role: UserRole.FAN,
+      },
+    });
+
+    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin" });
+    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan" });
+  });
+
+  afterAll(async () => {
+    await ctx.cleanup();
+  });
+
+  it("serves GET /api/matches, GET /api/matches/:id, and validates errors", async () => {
+    const app = createApp(ctx);
+
+    const listRes = await request(app).get("/api/matches");
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.matches).toHaveLength(1);
+    expect(listRes.body.matches[0]).toMatchObject({
+      id: "demo",
+      status: "live",
+      innings1: { runs: 0, wickets: 0, overs: "0.0", runRate: 0 },
+    });
+
+    const detailRes = await request(app).get("/api/matches/demo");
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.match.id).toBe("demo");
+
+    const missing = await request(app).get("/api/matches/no-such-match");
+    expect(missing.status).toBe(404);
+  });
+
+  it("enforces ADMIN role on POST /api/matches/:id/simulate and persists Ball + OutboxEvent", async () => {
+    const app = createApp(ctx);
+
+    // Unauthenticated -> 401
+    expect((await request(app).post("/api/matches/demo/simulate")).status).toBe(401);
+
+    // FAN -> 403
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/simulate")
+          .set("Authorization", `Bearer ${fanToken}`)
+      ).status,
+    ).toBe(403);
+
+    // ADMIN simulates a wide with non-striker run-out
+    const res = await request(app)
+      .post("/api/matches/demo/simulate")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        wideRuns: 1,
+        wicket: true,
+        dismissalType: DismissalType.RUN_OUT,
+        dismissedBatter: "Yashasvi Jaiswal",
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.ball).toMatchObject({
+      seq: 1,
+      cycle: 1,
+      innings: 1,
+      over: 0,
+      ball: 1,
+      wideRuns: 1,
+      extras: 1,
+      totalRuns: 1,
+      legalBall: false,
+      wicket: true,
+      dismissalType: "RUN_OUT",
+      dismissedBatter: "Yashasvi Jaiswal",
+    });
+    expect(res.body.scoreboard.innings1).toMatchObject({
+      runs: 1,
+      wickets: 1,
+      legalBalls: 0,
+      overs: "0.0",
+    });
+
+    // Outbox event committed atomically in the same transaction
+    const outbox = await ctx.prisma.outboxEvent.findMany({
+      where: { matchId: "demo" },
+    });
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]).toMatchObject({
+      eventType: "BALL_COMMITTED",
+      seq: 1,
+      status: OutboxStatus.PENDING,
+    });
+  });
+
+  it("returns balls strictly after since in ascending seq order", async () => {
+    const app = createApp(ctx);
+
+    for (let i = 0; i < 4; i++) {
+      const res = await request(app)
+        .post("/api/matches/demo/simulate")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ runs: i });
+      expect(res.status).toBe(201);
+    }
+
+    const all = await request(app).get("/api/matches/demo/balls");
+    expect(all.status).toBe(200);
+    expect(all.body.balls.map((b: { seq: number }) => b.seq)).toEqual([1, 2, 3, 4]);
+
+    const after2 = await request(app).get("/api/matches/demo/balls?since=2");
+    expect(after2.status).toBe(200);
+    expect(after2.body.balls.map((b: { seq: number }) => b.seq)).toEqual([3, 4]);
+
+    const after4 = await request(app).get("/api/matches/demo/balls?since=4");
+    expect(after4.status).toBe(200);
+    expect(after4.body.balls).toEqual([]);
+
+    const badSince = await request(app).get("/api/matches/demo/balls?since=-1");
+    expect(badSince.status).toBe(400);
+
+    const missing = await request(app).get("/api/matches/missing/balls?since=0");
+    expect(missing.status).toBe(404);
+  });
+
+  it("handles 15 concurrent simulate requests with unique contiguous seqs", async () => {
+    const app = createApp(ctx);
+
+    const responses = await Promise.all(
+      Array.from({ length: 15 }, () =>
+        request(app)
+          .post("/api/matches/demo/simulate")
+          .set("Authorization", `Bearer ${adminToken}`)
+          .send({ runs: 1 }),
+      ),
+    );
+
+    for (const r of responses) {
+      expect(r.status).toBe(201);
+    }
+
+    const seqs = responses
+      .map((r) => r.body.ball.seq as number)
+      .sort((a, b) => a - b);
+    expect(seqs).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+
+    const outboxCount = await ctx.prisma.outboxEvent.count({
+      where: { matchId: "demo" },
+    });
+    expect(outboxCount).toBe(15);
+  });
+
+  it("rolls back completely without consuming seq when delivery validation fails", async () => {
+    await expect(
+      appendNextBall(ctx.prisma, {
+        matchId: "demo",
+        autoLoop: true,
+        draft: {
+          runs: 1,
+          wideRuns: 1, // Invalid combination: wide + batter runs
+          noBallRuns: 0,
+          byeRuns: 0,
+          legByeRuns: 0,
+          penaltyRuns: 0,
+          wicket: false,
+          dismissalType: null,
+          dismissedBatter: null,
+        },
+      }),
+    ).rejects.toThrow(/Invalid simulated delivery/);
+
+    expect(await ctx.prisma.ball.count({ where: { matchId: "demo" } })).toBe(0);
+    expect(await ctx.prisma.outboxEvent.count({ where: { matchId: "demo" } })).toBe(0);
+
+    const match = await ctx.prisma.match.findUnique({ where: { id: "demo" } });
+    expect(match?.nextSeq).toBe(1);
+  });
+
+  it("loops demo match cycle while preserving history and strictly monotonic seq", async () => {
+    // 1-over demo match: 6 fair singles in inn 1 (target 7), then 2 balls (6 + 1) in inn 2
+    const drafts = [
+      ...Array.from({ length: 6 }, () => ({ runs: 1 })),
+      { runs: 6 },
+      { runs: 1 },
+      { runs: 4 }, // Starts cycle 2, seq 9!
+    ];
+
+    let lastSeq = 0;
+    let cycle2BallSeq = 0;
+    for (const d of drafts) {
+      const result = await appendNextBall(ctx.prisma, {
+        matchId: "demo",
+        autoLoop: true,
+        draft: {
+          runs: d.runs,
+          wideRuns: 0,
+          noBallRuns: 0,
+          byeRuns: 0,
+          legByeRuns: 0,
+          penaltyRuns: 0,
+          wicket: false,
+          dismissalType: null,
+          dismissedBatter: null,
+        },
+      });
+      expect(result.ball.seq).toBe(lastSeq + 1);
+      lastSeq = result.ball.seq;
+      if (result.ball.cycle === 2) {
+        cycle2BallSeq = result.ball.seq;
+      }
+    }
+
+    expect(cycle2BallSeq).toBe(9);
+    const allBalls = await ctx.prisma.ball.findMany({
+      where: { matchId: "demo" },
+      orderBy: { seq: "asc" },
+    });
+    expect(allBalls).toHaveLength(9);
+    expect(allBalls.map((b) => b.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+});
