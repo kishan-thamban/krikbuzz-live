@@ -124,6 +124,21 @@ export const leaderboardStreamEventSchema = z.object({
 
 export type LeaderboardStreamEvent = z.infer<typeof leaderboardStreamEventSchema>;
 
+export const commentaryStreamEventSchema = z.object({
+  type: z.literal("commentary"),
+  eventId: z.string().trim().min(1).max(200).optional(),
+  matchId: z.string().trim().min(1).max(128),
+  seq: z.number().int().min(1),
+  commentary: z.string().trim().min(1).max(400),
+  commentaryAt: z.string().min(1),
+});
+
+export type CommentaryStreamEvent = z.infer<typeof commentaryStreamEventSchema>;
+
+export const askResponseSchema = z.object({
+  answer: z.string().min(1),
+});
+
 export const matchIdParamSchema = z.object({
   id: z.string().trim().min(1).max(128),
 });

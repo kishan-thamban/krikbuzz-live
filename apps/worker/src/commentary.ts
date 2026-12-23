@@ -1,0 +1,211 @@
+import {
+  listBallsNeedingCommentary,
+  saveBallCommentary,
+  type PrismaClient,
+  type SaveCommentaryResult,
+} from "@krikbuzz/db";
+import type { BallEvent, LlmClient } from "@krikbuzz/shared";
+
+const COMMENTARY_SYSTEM_PROMPT = [
+  "You are a concise cricket commentator.",
+  "Write EXACTLY ONE short sentence describing the single delivery inside <delivery> JSON.",
+  "Use ONLY the fields present in <delivery>.",
+  "NEVER invent match totals, team scores, partnerships, milestones, player history, venues, weather, or events not in the JSON.",
+  "Respond with plain text only — one sentence, no quotes, no markdown, no bullets.",
+].join(" ");
+
+export function buildCommentaryDeliveryPayload(ball: BallEvent): Record<string, unknown> {
+  return {
+    innings: ball.innings,
+    over: ball.over,
+    ball: ball.ball,
+    battingTeam: ball.battingTeam,
+    bowlingTeam: ball.bowlingTeam,
+    batter: ball.batter,
+    bowler: ball.bowler,
+    runs: ball.runs,
+    wideRuns: ball.wideRuns,
+    noBallRuns: ball.noBallRuns,
+    byeRuns: ball.byeRuns,
+    legByeRuns: ball.legByeRuns,
+    penaltyRuns: ball.penaltyRuns,
+    extras: ball.extras,
+    totalRuns: ball.totalRuns,
+    legalBall: ball.legalBall,
+    wicket: ball.wicket,
+    dismissalType: ball.dismissalType ?? null,
+    dismissedBatter: ball.dismissedBatter ?? null,
+  };
+}
+
+/**
+ * Normalizes LLM output to a single concise sentence (<= 240 chars).
+ */
+export function normalizeCommentaryLine(raw: string): string | null {
+  const collapsed = raw.replace(/\s+/g, " ").trim().replace(/^["']|["']$/g, "");
+  if (collapsed.length === 0) return null;
+
+  // Keep only the first sentence if the model emitted multiple.
+  const match = collapsed.match(/^[^.!?]+[.!?]/);
+  const sentence = (match ? match[0] : collapsed).trim();
+  const capped = sentence.length > 240 ? `${sentence.slice(0, 237).trimEnd()}...` : sentence;
+  return capped.length > 0 ? capped : null;
+}
+
+export interface CommentaryWorkerOptions {
+  prisma: PrismaClient;
+  llm: LlmClient;
+  pollIntervalMs?: number;
+  batchSize?: number;
+  retryBaseMs?: number;
+  maxRetryBackoffMs?: number;
+  onCommentarySaved?: (result: SaveCommentaryResult) => void;
+  onError?: (error: unknown, ball?: BallEvent) => void;
+}
+
+export interface CommentaryTickStats {
+  inspected: number;
+  generated: number;
+  skippedDuplicate: number;
+  failed: number;
+  backoffSkipped: number;
+}
+
+/**
+ * Asynchronous background worker generating 1-line AI commentary for persisted balls.
+ * - Completely off the critical ball persistence / simulator / WebSocket delivery path.
+ * - Deduplicates via conditional DB update (`WHERE commentary IS NULL`).
+ * - Applies per-ball exponential backoff on temporary provider failures.
+ */
+export class CommentaryWorker {
+  private readonly prisma: PrismaClient;
+  private readonly llm: LlmClient;
+  private readonly pollIntervalMs: number;
+  private readonly batchSize: number;
+  private readonly retryBaseMs: number;
+  private readonly maxRetryBackoffMs: number;
+  private readonly onCommentarySaved?: (result: SaveCommentaryResult) => void;
+  private readonly onError?: (error: unknown, ball?: BallEvent) => void;
+
+  private readonly retryState = new Map<string, { failures: number; nextAt: number }>();
+  private timer: NodeJS.Timeout | null = null;
+  private running = false;
+  private ticking = false;
+
+  constructor(options: CommentaryWorkerOptions) {
+    this.prisma = options.prisma;
+    this.llm = options.llm;
+    this.pollIntervalMs = options.pollIntervalMs ?? 1000;
+    this.batchSize = options.batchSize ?? 5;
+    this.retryBaseMs = options.retryBaseMs ?? 2000;
+    this.maxRetryBackoffMs = options.maxRetryBackoffMs ?? 60_000;
+    this.onCommentarySaved = options.onCommentarySaved;
+    this.onError = options.onError;
+  }
+
+  async tick(nowMs = Date.now()): Promise<CommentaryTickStats> {
+    const stats: CommentaryTickStats = {
+      inspected: 0,
+      generated: 0,
+      skippedDuplicate: 0,
+      failed: 0,
+      backoffSkipped: 0,
+    };
+
+    if (this.ticking) return stats;
+    this.ticking = true;
+
+    try {
+      const balls = await listBallsNeedingCommentary(this.prisma, {
+        limit: this.batchSize,
+      });
+      stats.inspected = balls.length;
+
+      for (const ball of balls) {
+        const retry = this.retryState.get(ball.id);
+        if (retry && retry.nextAt > nowMs) {
+          stats.backoffSkipped += 1;
+          continue;
+        }
+
+        try {
+          const deliveryJson = JSON.stringify(buildCommentaryDeliveryPayload(ball));
+          const llmResult = await this.llm.complete({
+            messages: [
+              { role: "system", content: COMMENTARY_SYSTEM_PROMPT },
+              { role: "user", content: `<delivery>${deliveryJson}</delivery>` },
+            ],
+            maxTokens: 90,
+            temperature: 0.2,
+            responseFormat: "text",
+          });
+
+          const line = normalizeCommentaryLine(llmResult.text);
+          if (!line) {
+            throw new Error("Commentary provider returned an empty line");
+          }
+
+          const saved = await saveBallCommentary(this.prisma, {
+            ballId: ball.id,
+            commentary: line,
+          });
+
+          this.retryState.delete(ball.id);
+          if (saved) {
+            stats.generated += 1;
+            this.onCommentarySaved?.(saved);
+          } else {
+            stats.skippedDuplicate += 1;
+          }
+        } catch (err) {
+          stats.failed += 1;
+          const prevFailures = retry?.failures ?? 0;
+          const nextFailures = prevFailures + 1;
+          const delay = Math.min(
+            this.maxRetryBackoffMs,
+            this.retryBaseMs * Math.pow(2, nextFailures - 1),
+          );
+          this.retryState.set(ball.id, {
+            failures: nextFailures,
+            nextAt: nowMs + delay,
+          });
+          this.onError?.(err, ball);
+        }
+      }
+    } catch (err) {
+      this.onError?.(err);
+    } finally {
+      this.ticking = false;
+    }
+
+    return stats;
+  }
+
+  nudge(): void {
+    if (!this.running || this.ticking) return;
+    void this.tick();
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+
+    const scheduleNext = () => {
+      if (!this.running) return;
+      this.timer = setTimeout(() => {
+        void this.tick().finally(scheduleNext);
+      }, this.pollIntervalMs);
+    };
+
+    void this.tick().finally(scheduleNext);
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.retryState.clear();
+  }
+}

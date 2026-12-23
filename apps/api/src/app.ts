@@ -2,17 +2,20 @@ import express, { type Express } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import type { PrismaClient } from "@krikbuzz/db";
+import type { LlmClient } from "@krikbuzz/shared";
 import type { Redis } from "ioredis";
 import type { AppEnv } from "./lib/env.js";
 import { AppError } from "./lib/errors.js";
 import { createJwtHelpers } from "./lib/jwt.js";
 import { createErrorHandler, notFoundHandler } from "./middleware/errorHandler.js";
 import { createAdminRouter } from "./routes/admin.js";
+import { createAskRouter } from "./routes/ask.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createChatRouter } from "./routes/chat.js";
 import { createHealthRouter } from "./routes/health.js";
 import { createMatchesRouter } from "./routes/matches.js";
 import { createPredictionsRouter } from "./routes/predictions.js";
+import { AskMatchService } from "./services/ask.js";
 import {
   createModerationProvider,
   type ModerationProvider,
@@ -22,7 +25,9 @@ export interface AppDependencies {
   env: AppEnv;
   prisma: PrismaClient;
   redis: Redis;
+  llmClient?: LlmClient | null;
   moderationProvider?: ModerationProvider;
+  askService?: AskMatchService;
 }
 
 export function createApp(deps: AppDependencies): Express {
@@ -63,6 +68,17 @@ export function createApp(deps: AppDependencies): Express {
       env: deps.env,
     }),
   );
+  const llmClient = deps.llmClient ?? null;
+  const moderationProvider =
+    deps.moderationProvider ?? createModerationProvider(deps.env, llmClient);
+  const askService =
+    deps.askService ??
+    new AskMatchService({
+      prisma: deps.prisma,
+      llm: llmClient,
+      timeoutMs: deps.env.llm?.timeoutMs ?? 5000,
+    });
+
   app.use(createMatchesRouter({ prisma: deps.prisma, jwt }));
   app.use(createPredictionsRouter({ prisma: deps.prisma, jwt }));
   app.use(
@@ -70,11 +86,11 @@ export function createApp(deps: AppDependencies): Express {
       prisma: deps.prisma,
       redis: deps.redis,
       jwt,
-      moderationProvider:
-        deps.moderationProvider ?? createModerationProvider(deps.env),
+      moderationProvider,
       moderationTimeoutMs: deps.env.moderationTimeoutMs,
     }),
   );
+  app.use(createAskRouter({ askService, redis: deps.redis, env: deps.env }));
   app.use(createAdminRouter({ prisma: deps.prisma, jwt }));
 
   app.use(notFoundHandler);

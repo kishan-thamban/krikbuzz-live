@@ -37,3 +37,7 @@ export function getLeaderboardEventKey(
 ): string {
   return `leaderboard:${matchId}:${cycle}:${innings}:${over}`;
 }
+
+export function getCommentaryEventKey(matchId: string, seq: number): string {
+  return `commentary:${matchId}:${seq}`;
+}

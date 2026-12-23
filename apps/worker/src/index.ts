@@ -1,5 +1,7 @@
 ﻿import { createPrismaClient, reconcileUnsettledOvers } from "@krikbuzz/db";
+import { createOpenAiCompatibleLlmClient, type LlmClient } from "@krikbuzz/shared";
 import { Redis } from "ioredis";
+import { CommentaryWorker } from "./commentary.js";
 import { loadWorkerEnv } from "./env.js";
 import { OutboxRelay } from "./outboxRelay.js";
 import { DemoMatchSimulator } from "./simulator.js";
@@ -15,6 +17,11 @@ function main(): void {
   redis.on("error", (err: Error) => {
     console.error("Worker Redis error:", err.message);
   });
+
+  const llmClient: LlmClient | null =
+    env.commentary.enabled && env.llm
+      ? createOpenAiCompatibleLlmClient(env.llm)
+      : null;
 
   const relay = new OutboxRelay({
     prisma,
@@ -37,6 +44,28 @@ function main(): void {
     },
   });
 
+  const commentaryWorker = llmClient
+    ? new CommentaryWorker({
+        prisma,
+        llm: llmClient,
+        pollIntervalMs: env.commentary.pollIntervalMs,
+        batchSize: env.commentary.batchSize,
+        retryBaseMs: env.commentary.retryBaseMs,
+        onCommentarySaved: (saved) => {
+          console.log(
+            `[commentary] saved match=${saved.matchId} seq=${saved.seq}`,
+          );
+          relay.nudge();
+        },
+        onError: (err, ball) => {
+          console.error(
+            `[commentary] error${ball ? ` (match=${ball.matchId} seq=${ball.seq})` : ""}:`,
+            err instanceof Error ? err.message : err,
+          );
+        },
+      })
+    : null;
+
   const simulator = new DemoMatchSimulator({
     prisma,
     redis,
@@ -53,6 +82,7 @@ function main(): void {
       );
       // Prompt immediate outbox flush for low delivery latency.
       relay.nudge();
+      commentaryWorker?.nudge();
     },
     onError: (err) => {
       console.error("[sim] error:", err);
@@ -93,9 +123,10 @@ function main(): void {
   }, 30_000);
 
   relay.start();
+  commentaryWorker?.start();
   simulator.start();
   console.log(
-    `Krikbuzz Live Worker started (demo match "${env.demoMatchId}", interval ${env.simulatorIntervalMs}ms, outbox poll ${env.outboxPollIntervalMs}ms).`,
+    `Krikbuzz Live Worker started (demo match "${env.demoMatchId}", interval ${env.simulatorIntervalMs}ms, outbox poll ${env.outboxPollIntervalMs}ms, commentary ${commentaryWorker ? "enabled" : "disabled"}).`,
   );
 
   let shuttingDown = false;
@@ -105,6 +136,8 @@ function main(): void {
     console.log(`Worker received ${signal}, shutting down...`);
     clearInterval(reconcileInterval);
     await simulator.stop();
+    await commentaryWorker?.stop();
+    await llmClient?.close?.();
     await relay.stop();
     await redis.quit().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);

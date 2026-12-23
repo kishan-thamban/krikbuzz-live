@@ -1,4 +1,5 @@
-﻿import { loadEnv } from "./lib/env.js";
+﻿import { createOpenAiCompatibleLlmClient, type LlmClient } from "@krikbuzz/shared";
+import { loadEnv } from "./lib/env.js";
 import { createPrismaClient } from "./lib/prisma.js";
 import { createRedisClient } from "./lib/redis.js";
 import { createApp } from "./app.js";
@@ -11,10 +12,15 @@ function main(): void {
   const redis = createRedisClient(env.redisUrl);
   // Dedicated Redis subscriber connection (separate from command client).
   const redisSub = createRedisClient(env.redisUrl);
-  const app = createApp({ env, prisma, redis });
+  const llmClient: LlmClient | null = env.llm
+    ? createOpenAiCompatibleLlmClient(env.llm)
+    : null;
+  const app = createApp({ env, prisma, redis, llmClient });
 
   const server = app.listen(env.port, () => {
-    console.log(`Krikbuzz Live API running at http://localhost:${env.port}`);
+    console.log(
+      `Krikbuzz Live API running at http://localhost:${env.port} (moderation=${env.moderationProvider}, llm=${llmClient ? llmClient.model : "unconfigured"})`,
+    );
   });
 
   const wsHub = new MatchWebSocketHub({
@@ -36,6 +42,12 @@ function main(): void {
       await wsHub.close();
     } catch (err) {
       console.error("Error closing WebSocket hub:", err);
+    }
+
+    try {
+      await llmClient?.close?.();
+    } catch (err) {
+      console.error("Error closing LLM client:", err);
     }
 
     server.close(async () => {

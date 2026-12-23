@@ -67,9 +67,22 @@ const rawEnvSchema = z.object({
   AUTH_LOGIN_RATE_LIMIT: z.coerce.number().int().min(1).default(20),
   AUTH_LOGIN_FAIL_LIMIT: z.coerce.number().int().min(1).default(10),
   AUTH_RATE_WINDOW_SEC: z.coerce.number().int().min(1).default(900),
-  MODERATION_PROVIDER: z.enum(["unconfigured"]).default("unconfigured"),
+  MODERATION_PROVIDER: z.enum(["unconfigured", "llm"]).default("unconfigured"),
   MODERATION_TIMEOUT_MS: z.coerce.number().int().min(100).max(15000).default(3000),
+  LLM_BASE_URL: z.string().trim().min(1).optional(),
+  LLM_API_KEY: z.string().trim().min(1).optional(),
+  LLM_MODEL: z.string().trim().min(1).optional(),
+  LLM_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
+  ASK_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
+  ASK_RATE_WINDOW_SEC: z.coerce.number().int().min(1).default(60),
 });
+
+export interface LlmEnvConfig {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly model: string;
+  readonly timeoutMs: number;
+}
 
 export interface AppEnv {
   readonly nodeEnv: "development" | "test" | "production";
@@ -86,8 +99,13 @@ export interface AppEnv {
     readonly loginFailLimit: number;
     readonly windowSeconds: number;
   };
-  readonly moderationProvider: "unconfigured";
+  readonly moderationProvider: "unconfigured" | "llm";
   readonly moderationTimeoutMs: number;
+  readonly llm: LlmEnvConfig | null;
+  readonly askRateLimit: {
+    readonly limit: number;
+    readonly windowSeconds: number;
+  };
 }
 
 export function loadEnv(
@@ -141,6 +159,41 @@ export function loadEnv(
   const corsOrigins = parseCorsOrigins(rawCors, data.NODE_ENV);
   const trustProxy = parseTrustProxy(data.TRUST_PROXY);
 
+  const hasAnyLlm =
+    data.LLM_BASE_URL !== undefined ||
+    data.LLM_API_KEY !== undefined ||
+    data.LLM_MODEL !== undefined;
+
+  let llm: LlmEnvConfig | null = null;
+  if (hasAnyLlm) {
+    if (!data.LLM_BASE_URL || !data.LLM_API_KEY || !data.LLM_MODEL) {
+      throw new Error(
+        "Invalid environment configuration: LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL must all be provided together",
+      );
+    }
+    let parsedLlmUrl: URL;
+    try {
+      parsedLlmUrl = new URL(data.LLM_BASE_URL);
+    } catch {
+      throw new Error("Invalid environment configuration: LLM_BASE_URL must be a valid URL");
+    }
+    if (parsedLlmUrl.protocol !== "http:" && parsedLlmUrl.protocol !== "https:") {
+      throw new Error("Invalid environment configuration: LLM_BASE_URL must use http or https");
+    }
+    llm = Object.freeze({
+      baseUrl: data.LLM_BASE_URL,
+      apiKey: data.LLM_API_KEY,
+      model: data.LLM_MODEL,
+      timeoutMs: data.LLM_TIMEOUT_MS,
+    });
+  }
+
+  if (data.MODERATION_PROVIDER === "llm" && !llm) {
+    throw new Error(
+      "Invalid environment configuration: MODERATION_PROVIDER=llm requires LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL",
+    );
+  }
+
   return Object.freeze({
     nodeEnv: data.NODE_ENV,
     port: data.PORT,
@@ -158,5 +211,10 @@ export function loadEnv(
     }),
     moderationProvider: data.MODERATION_PROVIDER,
     moderationTimeoutMs: data.MODERATION_TIMEOUT_MS,
+    llm,
+    askRateLimit: Object.freeze({
+      limit: data.ASK_RATE_LIMIT,
+      windowSeconds: data.ASK_RATE_WINDOW_SEC,
+    }),
   });
 }

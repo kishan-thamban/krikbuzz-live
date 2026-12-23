@@ -34,6 +34,18 @@ export {
   type RequeueOutboxResult,
 } from "./outbox.js";
 export {
+  listBallsNeedingCommentary,
+  saveBallCommentary,
+  type SaveCommentaryResult,
+} from "./commentary.js";
+export {
+  buildAskMatchContext,
+  type AskMatchContext,
+  type BatterFigures,
+  type BowlerFigures,
+  type RecentDeliverySummary,
+} from "./matchContext.js";
+export {
   createApprovedChatMessage,
   markOutboxPublishedIfPending,
   type ChatMessageView,

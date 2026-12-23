@@ -4,13 +4,16 @@ import { listBallsSince, type PrismaClient } from "@krikbuzz/db";
 import {
   ballStreamEventSchema,
   chatStreamEventSchema,
+  commentaryStreamEventSchema,
   getBallEventKey,
   getChatEventKey,
+  getCommentaryEventKey,
   getMatchEventsChannel,
   leaderboardStreamEventSchema,
   wsQuerySchema,
   type BallStreamEvent,
   type ChatStreamEvent,
+  type CommentaryStreamEvent,
   type LeaderboardStreamEvent,
 } from "@krikbuzz/shared";
 import type { Redis } from "ioredis";
@@ -467,6 +470,23 @@ export class MatchWebSocketHub {
       return;
     }
 
+    if (eventType === "commentary") {
+      const validatedCommentary = commentaryStreamEventSchema.safeParse(parsedJson);
+      if (!validatedCommentary.success) {
+        this.onInvalidPayload?.(channel, "Invalid commentary event schema");
+        return;
+      }
+      const cEvent = validatedCommentary.data;
+      if (channel !== getMatchEventsChannel(cEvent.matchId)) {
+        this.onInvalidPayload?.(channel, "Channel/matchId mismatch");
+        return;
+      }
+      const key = cEvent.eventId ?? getCommentaryEventKey(cEvent.matchId, cEvent.seq);
+      const normalizedCommentary: CommentaryStreamEvent = { ...cEvent, eventId: key };
+      this.broadcastAuxEvent(normalizedCommentary.matchId, key, normalizedCommentary);
+      return;
+    }
+
     const validated = ballStreamEventSchema.safeParse(parsedJson);
     if (!validated.success) {
       if (eventType === "ball") {
@@ -500,7 +520,7 @@ export class MatchWebSocketHub {
   protected broadcastAuxEvent(
     matchId: string,
     eventKey: string,
-    payload: ChatStreamEvent | LeaderboardStreamEvent,
+    payload: ChatStreamEvent | LeaderboardStreamEvent | CommentaryStreamEvent,
   ): void {
     const room = this.rooms.get(matchId);
     if (!room || room.size === 0) return;

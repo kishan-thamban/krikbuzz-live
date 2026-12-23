@@ -17,6 +17,17 @@ const workerEnvSchema = z.object({
   OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(5),
   OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().min(50).max(60000).default(500),
   OUTBOX_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
+  COMMENTARY_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  COMMENTARY_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(1000),
+  COMMENTARY_BATCH_SIZE: z.coerce.number().int().min(1).max(50).default(5),
+  COMMENTARY_RETRY_BASE_MS: z.coerce.number().int().min(50).max(60000).default(2000),
+  LLM_BASE_URL: z.string().trim().min(1).optional(),
+  LLM_API_KEY: z.string().trim().min(1).optional(),
+  LLM_MODEL: z.string().trim().min(1).optional(),
+  LLM_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
 });
 
 export interface WorkerEnv {
@@ -31,6 +42,18 @@ export interface WorkerEnv {
   readonly outboxMaxAttempts: number;
   readonly outboxBackoffBaseMs: number;
   readonly outboxRetentionDays: number;
+  readonly commentary: {
+    readonly enabled: boolean;
+    readonly pollIntervalMs: number;
+    readonly batchSize: number;
+    readonly retryBaseMs: number;
+  };
+  readonly llm: {
+    readonly baseUrl: string;
+    readonly apiKey: string;
+    readonly model: string;
+    readonly timeoutMs: number;
+  } | null;
 }
 
 export function loadWorkerEnv(
@@ -61,6 +84,32 @@ export function loadWorkerEnv(
     throw new Error("Invalid worker environment: REDIS_URL is required in production");
   }
 
+  const hasAnyLlm =
+    data.LLM_BASE_URL !== undefined ||
+    data.LLM_API_KEY !== undefined ||
+    data.LLM_MODEL !== undefined;
+
+  let llm: WorkerEnv["llm"] = null;
+  if (hasAnyLlm) {
+    if (!data.LLM_BASE_URL || !data.LLM_API_KEY || !data.LLM_MODEL) {
+      throw new Error(
+        "Invalid worker environment: LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL must all be provided together",
+      );
+    }
+    llm = Object.freeze({
+      baseUrl: data.LLM_BASE_URL,
+      apiKey: data.LLM_API_KEY,
+      model: data.LLM_MODEL,
+      timeoutMs: data.LLM_TIMEOUT_MS,
+    });
+  }
+
+  if (data.COMMENTARY_ENABLED && !llm) {
+    throw new Error(
+      "Invalid worker environment: COMMENTARY_ENABLED=true requires LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL",
+    );
+  }
+
   return Object.freeze({
     nodeEnv: data.NODE_ENV,
     databaseUrl: data.DATABASE_URL,
@@ -73,5 +122,12 @@ export function loadWorkerEnv(
     outboxMaxAttempts: data.OUTBOX_MAX_ATTEMPTS,
     outboxBackoffBaseMs: data.OUTBOX_BACKOFF_BASE_MS,
     outboxRetentionDays: data.OUTBOX_RETENTION_DAYS,
+    commentary: Object.freeze({
+      enabled: data.COMMENTARY_ENABLED,
+      pollIntervalMs: data.COMMENTARY_POLL_INTERVAL_MS,
+      batchSize: data.COMMENTARY_BATCH_SIZE,
+      retryBaseMs: data.COMMENTARY_RETRY_BASE_MS,
+    }),
+    llm,
   });
 }
