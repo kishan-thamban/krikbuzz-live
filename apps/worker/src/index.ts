@@ -59,19 +59,38 @@ function main(): void {
     },
   });
 
-  // Restart-safe sweep to settle any completed overs left unsettled before crash/restart.
-  void reconcileUnsettledOvers(prisma)
-    .then((res) => {
+  // Restart-safe + periodic settlement sweep so transient DB glitches never leave
+  // completed overs permanently unsettled until the next worker restart.
+  let reconciling = false;
+  const runReconciliation = async (): Promise<void> => {
+    if (reconciling) return;
+    reconciling = true;
+    try {
+      const res = await reconcileUnsettledOvers(prisma, undefined, {
+        onError: (err, group) => {
+          console.error(
+            `[predictions] reconciliation failed for ${group.matchId} c${group.cycle} i${group.innings} o${group.over}:`,
+            err,
+          );
+        },
+      });
       if (res.predictionsSettled > 0) {
         console.log(
           `[predictions] reconciled ${res.predictionsSettled} predictions across ${res.oversSettled} completed over(s).`,
         );
         relay.nudge();
       }
-    })
-    .catch((err) => {
-      console.error("[predictions] startup reconciliation error:", err);
-    });
+    } catch (err) {
+      console.error("[predictions] reconciliation sweep error:", err);
+    } finally {
+      reconciling = false;
+    }
+  };
+
+  void runReconciliation();
+  const reconcileInterval = setInterval(() => {
+    void runReconciliation();
+  }, 30_000);
 
   relay.start();
   simulator.start();
@@ -84,6 +103,7 @@ function main(): void {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Worker received ${signal}, shutting down...`);
+    clearInterval(reconcileInterval);
     await simulator.stop();
     await relay.stop();
     await redis.quit().catch(() => undefined);
