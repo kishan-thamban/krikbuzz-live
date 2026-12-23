@@ -348,6 +348,25 @@ describe("predictions, over locking, settlement, and leaderboard", () => {
       });
     }
 
+    // Direct assertion on 0-point opposite-bucket settlement row
+    const charlieOver1 = await ctx.prisma.prediction.findUnique({
+      where: {
+        userId_matchId_cycle_innings_over: {
+          userId: fanCId,
+          matchId: "demo",
+          cycle: 1,
+          innings: 1,
+          over: 1,
+        },
+      },
+    });
+    expect(charlieOver1).toMatchObject({
+      actualRuns: 0,
+      actualBucket: "ZERO_TO_FIVE",
+      points: 0,
+    });
+    expect(charlieOver1?.settledAt).not.toBeNull();
+
     const lb2 = await request(app).get("/api/matches/demo/leaderboard?cycle=1");
     expect(lb2.status).toBe(200);
     expect(lb2.body.leaderboard[2]).toMatchObject({
@@ -355,6 +374,178 @@ describe("predictions, over locking, settlement, and leaderboard", () => {
       points: 3,
       predictionsCount: 2,
     });
+  });
+
+  it("accepts only the next eligible unstarted over across innings, completion, and cycle changes", async () => {
+    const app = createApp(ctx);
+
+    // At 0.0 (no balls yet): ONLY (1, 0) is eligible
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanAToken}`)
+          .send({ innings: 1, over: 1, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanAToken}`)
+          .send({ innings: 2, over: 0, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanAToken}`)
+          .send({ innings: 1, over: 0, bucket: "0-5" })
+      ).status,
+    ).toBe(201);
+
+    // Start over 0 (1 ball) -> ONLY (1, 1) is eligible
+    await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: makeDraft({ runs: 1 }),
+    });
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanBToken}`)
+          .send({ innings: 1, over: 0, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanBToken}`)
+          .send({ innings: 2, over: 0, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanBToken}`)
+          .send({ innings: 1, over: 1, bucket: "6-10" })
+      ).status,
+    ).toBe(201);
+
+    // Finish over 0 (5 more legal balls) and start over 1 (final over of innings 1, oversLimit=2)
+    for (let i = 0; i < 6; i++) {
+      await appendNextBall(ctx.prisma, {
+        matchId: "demo",
+        autoLoop: true,
+        draft: makeDraft({ runs: 1 }),
+      });
+    }
+    // During final over of innings 1: NO over left in innings 1, and innings 2 hasn't started yet
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanCToken}`)
+          .send({ innings: 1, over: 1, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanCToken}`)
+          .send({ innings: 2, over: 0, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+
+    // Finish innings 1 (5 more legal balls) -> now innings 2 over 0 is eligible!
+    for (let i = 0; i < 5; i++) {
+      await appendNextBall(ctx.prisma, {
+        matchId: "demo",
+        autoLoop: true,
+        draft: makeDraft({ runs: 1 }),
+      });
+    }
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanCToken}`)
+          .send({ innings: 2, over: 1, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanCToken}`)
+          .send({ innings: 2, over: 0, bucket: "6-10" })
+      ).status,
+    ).toBe(201);
+
+    // Chase target in innings 2 (12 runs + 1 = 13) -> autoLoop=false completes match
+    await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: false, draft: makeDraft({ runs: 6 }) });
+    await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: false, draft: makeDraft({ runs: 6 }) });
+    await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: false, draft: makeDraft({ runs: 1 }) });
+
+    // Match completed -> all predictions rejected
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanAToken}`)
+          .send({ innings: 2, over: 1, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+
+    // Roll into cycle 2 with autoLoop=true (starts cycle 2, innings 1, over 0)
+    const c2Ball1 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: makeDraft({ runs: 2 }),
+    });
+    expect(c2Ball1.ball.cycle).toBe(2);
+
+    // In cycle 2 after ball 1: (1, 0) locked, (1, 1) eligible even though fanB predicted (1, 1) in cycle 1!
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanBToken}`)
+          .send({ innings: 1, over: 0, bucket: "0-5" })
+      ).status,
+    ).toBe(409);
+    const c2Pred = await request(app)
+      .post("/api/matches/demo/predictions")
+      .set("Authorization", `Bearer ${fanBToken}`)
+      .send({ innings: 1, over: 1, bucket: "11+" });
+    expect(c2Pred.status).toBe(201);
+    expect(c2Pred.body.prediction.cycle).toBe(2);
+  });
+
+  it("serializes concurrent HTTP prediction and HTTP simulate requests on the Match row lock", async () => {
+    const app = createApp(ctx);
+
+    const [predRes, simRes] = await Promise.all([
+      request(app)
+        .post("/api/matches/demo/predictions")
+        .set("Authorization", `Bearer ${fanAToken}`)
+        .send({ innings: 1, over: 0, bucket: "0-5" }),
+      request(app)
+        .post("/api/matches/demo/simulate")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ runs: 1 }),
+    ]);
+
+    expect(simRes.status).toBe(201);
+    expect([201, 409]).toContain(predRes.status);
+    expect(await ctx.prisma.prediction.count({ where: { matchId: "demo" } })).toBe(
+      predRes.status === 201 ? 1 : 0,
+    );
   });
 
   it("recovers unsettled predictions on completed overs via reconcileUnsettledOvers", async () => {
@@ -381,7 +572,11 @@ describe("predictions, over locking, settlement, and leaderboard", () => {
     });
 
     const recovered = await reconcileUnsettledOvers(ctx.prisma, "demo");
-    expect(recovered).toEqual({ oversSettled: 1, predictionsSettled: 1 });
+    expect(recovered).toEqual({
+      oversSettled: 1,
+      predictionsSettled: 1,
+      failedGroups: 0,
+    });
 
     const pred = await ctx.prisma.prediction.findFirst({ where: { userId: fanAId } });
     expect(pred?.points).toBe(10);

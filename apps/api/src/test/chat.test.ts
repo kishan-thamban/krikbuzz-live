@@ -3,7 +3,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import request from "supertest";
 import {
   appendNextBall,
+  claimNonBallOutboxEvents,
   createPrismaClient,
+  markOutboxPublished,
   MatchStatus,
   OutboxStatus,
   UserRole,
@@ -390,5 +392,138 @@ describe("moderated realtime fan chat", () => {
 
     demoClientB.ws.close();
     otherClientB.ws.close();
+  });
+
+  it("delivers PREDICTIONS_SETTLED and CHAT_APPROVED outbox events via Redis without affecting ball replay", async () => {
+    const redisSub = createRedisClient(ctx.env.redisUrl);
+    const flakyRedis = new Proxy(ctx.redis, {
+      get(target, prop) {
+        if (prop === "publish") {
+          return async () => {
+            throw new Error("Simulated fast-path publish failure");
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Redis;
+
+    const server = http.createServer(
+      createApp({
+        env: ctx.env,
+        prisma: ctx.prisma,
+        redis: ctx.redis,
+        moderationProvider: allowModeration,
+      }),
+    );
+    const flakyChatApp = createApp({
+      env: ctx.env,
+      prisma: ctx.prisma,
+      redis: flakyRedis,
+      moderationProvider: allowModeration,
+    });
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const port = (server.address() as { port: number }).port;
+    const hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub,
+      heartbeatIntervalMs: 0,
+    });
+
+    cleanups.push(async () => {
+      await hub.close();
+      await new Promise<void>((res) => server.close(() => res()));
+      await redisSub.quit();
+    });
+
+    // Submit prediction for over 0, then complete over 0 -> emits PREDICTIONS_SETTLED outbox event
+    const predRes = await request(server)
+      .post("/api/matches/demo/predictions")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ innings: 1, over: 0, bucket: "6-10" });
+    expect(predRes.status).toBe(201);
+
+    for (let i = 0; i < 6; i++) {
+      await appendNextBall(ctx.prisma, {
+        matchId: "demo",
+        autoLoop: true,
+        rng: () => 0.3, // 1 run each -> 6 runs ("6-10")
+      });
+    }
+
+    // Post chat whose fast-path Redis publish fails -> remains PENDING in OutboxEvent
+    const chatRes = await request(flakyChatApp)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Outbox fallback works!" });
+    expect(chatRes.status).toBe(201);
+
+    const demoClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=4`);
+    const otherClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=other&since=0`);
+
+    // Initial replay delivers ONLY balls 5 and 6 (unaffected by pending non-ball outbox events)
+    const replayed = await demoClient.waitForCount(2);
+    expect(replayed.map((m) => [m.type, m.seq])).toEqual([
+      ["ball", 5],
+      ["ball", 6],
+    ]);
+
+    // Relay drains non-ball outbox events (PREDICTIONS_SETTLED + CHAT_APPROVED) in FIFO order
+    const nonBallEvents = await claimNonBallOutboxEvents(ctx.prisma, {
+      workerId: "audit-relay",
+      leaseSeconds: 30,
+      limit: 10,
+    });
+    expect(nonBallEvents.map((e) => e.eventType)).toEqual([
+      "PREDICTIONS_SETTLED",
+      "CHAT_APPROVED",
+    ]);
+
+    for (const evt of nonBallEvents) {
+      await ctx.redis.publish(
+        getMatchEventsChannel(evt.matchId),
+        JSON.stringify(evt.payload),
+      );
+      await markOutboxPublished(ctx.prisma, {
+        id: evt.id,
+        leaseOwner: evt.leaseOwner,
+        attempts: evt.attempts,
+      });
+    }
+
+    const withAux = await demoClient.waitForCount(4);
+    expect(withAux[2]?.type).toBe("leaderboard");
+    expect(withAux[3]).toMatchObject({
+      type: "chat",
+      matchId: "demo",
+      text: "Outbox fallback works!",
+    });
+    expect(otherClient.messages).toHaveLength(0);
+
+    // Ball seq=7 still delivers cleanly in sequence right after leaderboard & chat
+    const b7 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    await ctx.redis.publish(
+      getMatchEventsChannel("demo"),
+      JSON.stringify({ type: "ball", ...b7.ball }),
+    );
+    const withBall7 = await demoClient.waitForCount(5);
+    expect(withBall7[4]).toMatchObject({ type: "ball", seq: 7 });
+
+    // Reconnecting client with since=5 gets ONLY balls [6, 7]
+    const reconnected = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=5`);
+    const replayCheck = await reconnected.waitForCount(2);
+    expect(replayCheck.map((m) => [m.type, m.seq])).toEqual([
+      ["ball", 6],
+      ["ball", 7],
+    ]);
+
+    demoClient.ws.close();
+    otherClient.ws.close();
+    reconnected.ws.close();
   });
 });
