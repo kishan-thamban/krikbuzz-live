@@ -1,0 +1,224 @@
+import type {
+  AuthResponse,
+  BallEvent,
+  Innings,
+  InningsScore,
+  LoginRequest,
+  MatchSummary,
+  PredictionBucket,
+  PredictionRequest,
+  SignupRequest,
+} from "@krikbuzz/shared";
+import { API_BASE_URL } from "./config.ts";
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly details?: unknown;
+  public readonly retryAfterSeconds?: number;
+
+  constructor(
+    status: number,
+    message: string,
+    details?: unknown,
+    retryAfterSeconds?: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export interface MatchScoreboardView extends MatchSummary {
+  competition: string | null;
+  startTime: string | null;
+  currentInnings: Innings;
+  target: number | null;
+  innings1: InningsScore;
+  innings2: InningsScore;
+  battingTeam: string;
+  bowlingTeam: string;
+  striker: string;
+  nonStriker: string;
+  bowler: string;
+  lastSeq: number;
+}
+
+export interface PredictionRecord {
+  id: string;
+  userId: string;
+  matchId: string;
+  cycle: number;
+  innings: Innings;
+  over: number;
+  bucket: PredictionBucket;
+  points: number;
+  settledAt: string | null;
+  actualRuns: number | null;
+  actualBucket: PredictionBucket | null;
+  createdAt: string;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  name: string;
+  points: number;
+  predictionsCount: number;
+  exactHits: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  matchId: string;
+  userId: string;
+  userName: string;
+  text: string;
+  createdAt: string;
+}
+
+let onUnauthorizedCallback: (() => void) | null = null;
+let tokenProvider: () => string | null = () => null;
+
+export function configureApiAuth(options: {
+  getToken: () => string | null;
+  onUnauthorized: () => void;
+}): void {
+  tokenProvider = options.getToken;
+  onUnauthorizedCallback = options.onUnauthorized;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  config: { auth?: boolean; triggerLogoutOn401?: boolean } = {},
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  if (config.auth) {
+    const token = tokenProvider();
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (response.status === 401 && config.auth && config.triggerLogoutOn401 !== false) {
+    onUnauthorizedCallback?.();
+  }
+
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const message =
+      typeof data?.["error"] === "string"
+        ? data["error"]
+        : `Request failed (${response.status})`;
+    const retryHeader = response.headers.get("retry-after");
+    const retryAfterSeconds =
+      retryHeader && Number.isFinite(Number(retryHeader))
+        ? Number(retryHeader)
+        : undefined;
+    throw new ApiError(
+      response.status,
+      message,
+      data?.["details"],
+      retryAfterSeconds,
+    );
+  }
+
+  return data as T;
+}
+
+export const api = {
+  signup(body: SignupRequest): Promise<AuthResponse> {
+    return apiRequest<AuthResponse>("/api/auth/signup", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  login(body: LoginRequest): Promise<AuthResponse> {
+    return apiRequest<AuthResponse>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  listMatches(): Promise<{ matches: MatchScoreboardView[] }> {
+    return apiRequest<{ matches: MatchScoreboardView[] }>("/api/matches");
+  },
+
+  getMatch(matchId: string): Promise<{ match: MatchScoreboardView }> {
+    return apiRequest<{ match: MatchScoreboardView }>(
+      `/api/matches/${encodeURIComponent(matchId)}`,
+    );
+  },
+
+  getBalls(matchId: string, since = 0): Promise<{ balls: BallEvent[] }> {
+    return apiRequest<{ balls: BallEvent[] }>(
+      `/api/matches/${encodeURIComponent(matchId)}/balls?since=${Math.max(0, Math.floor(since))}`,
+    );
+  },
+
+  submitPrediction(
+    matchId: string,
+    body: PredictionRequest,
+  ): Promise<{ prediction: PredictionRecord }> {
+    return apiRequest<{ prediction: PredictionRecord }>(
+      `/api/matches/${encodeURIComponent(matchId)}/predictions`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      { auth: true },
+    );
+  },
+
+  getLeaderboard(
+    matchId: string,
+    cycle?: number,
+  ): Promise<{ matchId: string; cycle: number | null; leaderboard: LeaderboardEntry[] }> {
+    const query = cycle !== undefined ? `?cycle=${cycle}` : "";
+    return apiRequest(
+      `/api/matches/${encodeURIComponent(matchId)}/leaderboard${query}`,
+    );
+  },
+
+  sendChatMessage(
+    matchId: string,
+    text: string,
+  ): Promise<{ message: ChatMessageRecord }> {
+    return apiRequest<{ message: ChatMessageRecord }>(
+      `/api/matches/${encodeURIComponent(matchId)}/chat`,
+      {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      },
+      { auth: true },
+    );
+  },
+
+  askMatch(matchId: string, question: string): Promise<{ answer: string }> {
+    return apiRequest<{ answer: string }>(
+      `/api/matches/${encodeURIComponent(matchId)}/ask`,
+      {
+        method: "POST",
+        body: JSON.stringify({ question }),
+      },
+    );
+  },
+};
