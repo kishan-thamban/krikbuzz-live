@@ -1,0 +1,388 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import type { BallEvent } from "@krikbuzz/shared";
+import { ApiError, api, type MatchScoreboardView } from "../lib/api.ts";
+import { useAuthStore } from "../store/authStore.ts";
+import { HomePage } from "../pages/HomePage.tsx";
+import { AuthModal } from "../components/AuthModal.tsx";
+import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
+import { ChatPanel } from "../components/ChatPanel.tsx";
+import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
+import { App } from "../App.tsx";
+
+const sampleMatch: MatchScoreboardView = {
+  id: "demo",
+  name: "Mumbai Strikers vs Delhi Royals",
+  teamA: "Mumbai Strikers",
+  teamB: "Delhi Royals",
+  status: "live",
+  oversLimit: 5,
+  cycle: 1,
+  nextSeq: 3,
+  competition: "Krikbuzz Live Demo",
+  startTime: "2026-12-23T04:00:00.000Z",
+  currentInnings: 1,
+  target: null,
+  innings1: { cycle: 1, innings: 1, runs: 10, extras: { wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, total: 0 }, wickets: 1, legalBalls: 2, overs: "0.2", runRate: 30, lastSeq: 2, totalDeliveries: 2 },
+  innings2: { cycle: 1, innings: 2, runs: 0, extras: { wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, total: 0 }, wickets: 0, legalBalls: 0, overs: "0.0", runRate: 0, lastSeq: 0, totalDeliveries: 0 },
+  battingTeam: "Mumbai Strikers",
+  bowlingTeam: "Delhi Royals",
+  striker: "A. Sharma",
+  nonStriker: "R. Verma",
+  bowler: "K. Singh",
+  lastSeq: 2,
+};
+
+const sampleBalls: BallEvent[] = [
+  {
+    id: "b1",
+    matchId: "demo",
+    seq: 1,
+    cycle: 1,
+    innings: 1,
+    over: 0,
+    ball: 1,
+    battingTeam: "Mumbai Strikers",
+    bowlingTeam: "Delhi Royals",
+    batter: "A. Sharma",
+    bowler: "K. Singh",
+    runs: 6,
+    wideRuns: 0,
+    noBallRuns: 0,
+    byeRuns: 0,
+    legByeRuns: 0,
+    penaltyRuns: 0,
+    extras: 0,
+    totalRuns: 6,
+    wicket: false,
+    dismissalType: null,
+    dismissedBatter: null,
+    legalBall: true,
+    commentary: "Launched straight over long-on for six!",
+    commentaryAt: "2026-12-23T05:00:02.000Z",
+    timestamp: "2026-12-23T05:00:00.000Z",
+  },
+  {
+    id: "b2",
+    matchId: "demo",
+    seq: 2,
+    cycle: 1,
+    innings: 1,
+    over: 0,
+    ball: 2,
+    battingTeam: "Mumbai Strikers",
+    bowlingTeam: "Delhi Royals",
+    batter: "A. Sharma",
+    bowler: "K. Singh",
+    runs: 4,
+    wideRuns: 0,
+    noBallRuns: 0,
+    byeRuns: 0,
+    legByeRuns: 0,
+    penaltyRuns: 0,
+    extras: 0,
+    totalRuns: 4,
+    wicket: false,
+    dismissalType: null,
+    dismissedBatter: null,
+    legalBall: true,
+    commentary: null,
+    commentaryAt: null,
+    timestamp: "2026-12-23T05:00:03.000Z",
+  },
+];
+
+class StubWebSocket {
+  static OPEN = 1;
+  static CONNECTING = 0;
+  static CLOSED = 3;
+  public onopen: (() => void) | null = null;
+  public onmessage: ((e: { data: string }) => void) | null = null;
+  public onerror: (() => void) | null = null;
+  public onclose: (() => void) | null = null;
+  public readyState = 1;
+  constructor() {
+    queueMicrotask(() => this.onopen?.());
+  }
+  close() {
+    this.readyState = 3;
+  }
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  Element.prototype.scrollIntoView = vi.fn();
+  useAuthStore.setState({
+    token: null,
+    user: null,
+    authModalOpen: false,
+    authModalMode: "login",
+    sessionExpiredNotice: false,
+  });
+  vi.stubGlobal("WebSocket", StubWebSocket);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("HomePage", () => {
+  it("renders featured demo match and handles empty and error+retry states", async () => {
+    const listSpy = vi
+      .spyOn(api, "listMatches")
+      .mockRejectedValueOnce(new Error("Network down"))
+      .mockResolvedValueOnce({ matches: [] })
+      .mockResolvedValueOnce({ matches: [sampleMatch] });
+    vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    // Error state first
+    expect(await screen.findByText(/Unable to reach match feed/i)).toBeInTheDocument();
+    expect(screen.getByText(/Network down/i)).toBeInTheDocument();
+
+    // Retry -> empty state
+    fireEvent.click(screen.getByRole("button", { name: /Try again/i }));
+    expect(await screen.findByText(/No matches scheduled yet/i)).toBeInTheDocument();
+
+    // Refresh -> featured demo match
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Mumbai Strikers vs Delhi Royals/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("10/1")).toBeInTheDocument();
+    expect(listSpy).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("AuthModal", () => {
+  it("validates input, handles login/signup, and displays expired session notice", async () => {
+    const loginSpy = vi.spyOn(api, "login").mockResolvedValue({
+      token: "jwt-123",
+      user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
+    });
+
+    useAuthStore.setState({
+      authModalOpen: true,
+      authModalMode: "login",
+      sessionExpiredNotice: true,
+    });
+
+    render(<AuthModal />);
+    expect(screen.getByText(/Your session expired/i)).toBeInTheDocument();
+
+    // Invalid email triggers validation error without calling API
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "bad-email" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password123" } });
+    const submitBtn = screen.getAllByRole("button", { name: /^Log in$/i })[1]!;
+    fireEvent.click(submitBtn);
+    expect(await screen.findByText(/invalid email/i)).toBeInTheDocument();
+    expect(loginSpy).not.toHaveBeenCalled();
+
+    // Valid login succeeds and stores session
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "priya@example.com" } });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(useAuthStore.getState().user?.name).toBe("Priya");
+      expect(useAuthStore.getState().authModalOpen).toBe(false);
+    });
+    expect(loginSpy).toHaveBeenCalledWith({
+      email: "priya@example.com",
+      password: "password123",
+    });
+  });
+
+  it("handles signup API failure gracefully", async () => {
+    vi.spyOn(api, "signup").mockRejectedValue(
+      new ApiError(409, "An account with this email already exists."),
+    );
+
+    useAuthStore.setState({ authModalOpen: true, authModalMode: "signup" });
+    render(<AuthModal />);
+
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Arjun" } });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "arjun@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "securepass1" } });
+    fireEvent.click(screen.getByRole("button", { name: /Create account/i }));
+
+    expect(
+      await screen.findByText(/already exists/i),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("PredictionsPanel", () => {
+  it("submits prediction, renders leaderboard, and shows locked state when expectedOver is null", async () => {
+    act(() => {
+      useAuthStore.setState({
+        token: "jwt-fan",
+        user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
+      });
+    });
+    vi.spyOn(api, "getLeaderboard").mockResolvedValue({
+      matchId: "demo",
+      cycle: null,
+      leaderboard: [
+        { rank: 1, userId: "u1", name: "Priya", points: 13, predictionsCount: 2, exactHits: 1 },
+      ],
+    });
+    const submitSpy = vi.spyOn(api, "submitPrediction").mockResolvedValue({
+      prediction: {
+        id: "p1",
+        userId: "u1",
+        matchId: "demo",
+        cycle: 1,
+        innings: 1,
+        over: 1,
+        bucket: "6-10",
+        points: 0,
+        settledAt: null,
+        actualRuns: null,
+        actualBucket: null,
+        createdAt: "2026-12-23T05:00:00.000Z",
+      },
+    });
+
+    const { rerender } = render(
+      <PredictionsPanel
+        matchId="demo"
+        activeCycle={1}
+        expectedOver={{ innings: 1, over: 1 }}
+        leaderboardVersion={0}
+      />,
+    );
+
+    expect(await screen.findByText("Priya")).toBeInTheDocument();
+    expect(screen.getByText("13")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "6-10" }));
+    fireEvent.click(screen.getByRole("button", { name: /Submit prediction/i }));
+
+    expect(await screen.findByText(/Locked in "6-10"/i)).toBeInTheDocument();
+    expect(submitSpy).toHaveBeenCalledWith("demo", {
+      innings: 1,
+      over: 1,
+      bucket: "6-10",
+    });
+
+    rerender(
+      <PredictionsPanel
+        matchId="demo"
+        activeCycle={1}
+        expectedOver={null}
+        leaderboardVersion={0}
+      />,
+    );
+    expect(screen.getByText(/Predictions are locked right now/i)).toBeInTheDocument();
+  });
+});
+
+describe("ChatPanel", () => {
+  it("shows login prompt when logged out and never optimistically renders rejected messages", async () => {
+    const { rerender } = render(<ChatPanel matchId="demo" messages={[]} />);
+    expect(
+      screen.getByRole("button", { name: /Log in to join the conversation/i }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      useAuthStore.setState({
+        token: "jwt-fan",
+        user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
+      });
+    });
+
+    const onAccepted = vi.fn();
+    const sendSpy = vi
+      .spyOn(api, "sendChatMessage")
+      .mockRejectedValueOnce(
+        new ApiError(422, "Blocked", { reason: "abusive language" }),
+      )
+      .mockRejectedValueOnce(new ApiError(429, "Too many messages", undefined, 7))
+      .mockRejectedValueOnce(new ApiError(503, "Moderation down"))
+      .mockResolvedValueOnce({
+        message: {
+          id: "m1",
+          matchId: "demo",
+          userId: "u1",
+          userName: "Priya",
+          text: "What a boundary!",
+          createdAt: "2026-12-23T05:00:00.000Z",
+        },
+      });
+
+    rerender(
+      <ChatPanel matchId="demo" messages={[]} onMessageAccepted={onAccepted} />,
+    );
+
+    const input = screen.getByLabelText("Chat message");
+    const sendBtn = screen.getByRole("button", { name: /Send chat message/i });
+
+    // 422 moderation block
+    fireEvent.change(input, { target: { value: "bad message" } });
+    fireEvent.click(sendBtn);
+    expect(await screen.findByText(/Message blocked by moderation: abusive language/i)).toBeInTheDocument();
+    expect(onAccepted).not.toHaveBeenCalled();
+
+    // 429 rate limit
+    fireEvent.click(sendBtn);
+    expect(await screen.findByText(/Try again in 7s/i)).toBeInTheDocument();
+
+    // 503 unavailable
+    fireEvent.click(sendBtn);
+    expect(await screen.findByText(/moderation is currently unavailable/i)).toBeInTheDocument();
+
+    // 201 accepted calls onMessageAccepted and clears input
+    fireEvent.change(input, { target: { value: "What a boundary!" } });
+    fireEvent.click(sendBtn);
+    await waitFor(() => {
+      expect(onAccepted).toHaveBeenCalledTimes(1);
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(4);
+    expect(input).toHaveValue("");
+  });
+});
+
+describe("AskMatchPanel", () => {
+  it("submits suggested questions and handles 503 unavailable responses", async () => {
+    vi.spyOn(api, "askMatch")
+      .mockResolvedValueOnce({ answer: "A. Sharma leads with 10 runs off 2 balls." })
+      .mockRejectedValueOnce(new ApiError(503, "Not configured"));
+
+    render(<AskMatchPanel matchId="demo" />);
+    fireEvent.click(screen.getByRole("button", { name: "Who is the top scorer?" }));
+    expect(
+      await screen.findByText(/A. Sharma leads with 10 runs/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "What is the current run rate?" }));
+    expect(
+      await screen.findByText(/currently unavailable because no AI provider is configured/i),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("MatchPage via App", () => {
+  it("loads live scoreboard, ball feed with commentary, and handles route transition cleanly", async () => {
+    window.history.pushState({}, "", "/matches/demo");
+    vi.spyOn(api, "getMatch").mockResolvedValue({ match: sampleMatch });
+    vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+    vi.spyOn(api, "getLeaderboard").mockResolvedValue({
+      matchId: "demo",
+      cycle: null,
+      leaderboard: [],
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("10/0")).toBeInTheDocument();
+    expect(screen.getByText(/Launched straight over long-on for six!/i)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeInTheDocument();
+  });
+});
