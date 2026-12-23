@@ -5,6 +5,7 @@ import {
   InvalidPredictionOverError,
   MatchNotFoundError,
   PredictionLockedError,
+  PredictionNotEligibleError,
   submitPrediction,
   type PrismaClient,
 } from "@krikbuzz/db";
@@ -73,6 +74,10 @@ export function createPredictionsRouter(deps: {
         }
         if (err instanceof PredictionLockedError) {
           next(new AppError(409, err.message, "PREDICTION_LOCKED"));
+          return;
+        }
+        if (err instanceof PredictionNotEligibleError) {
+          next(new AppError(409, err.message, "PREDICTION_NOT_ELIGIBLE"));
           return;
         }
         if (err instanceof DuplicatePredictionError) {

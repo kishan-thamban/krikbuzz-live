@@ -44,6 +44,7 @@ export {
   getMatchLeaderboard,
   InvalidPredictionOverError,
   PredictionLockedError,
+  PredictionNotEligibleError,
   reconcileUnsettledOvers,
   settleOverPredictionsInTx,
   submitPrediction,

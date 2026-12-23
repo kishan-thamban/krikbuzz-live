@@ -57,6 +57,13 @@ export class PredictionLockedError extends Error {
   }
 }
 
+export class PredictionNotEligibleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PredictionNotEligibleError";
+  }
+}
+
 export class DuplicatePredictionError extends Error {
   constructor(message: string) {
     super(message);
@@ -130,19 +137,40 @@ export async function submitPrediction(
       );
     }
 
+    // Determine the single next eligible, unstarted over for the current innings.
+    const hasCurrentOverStarted = ballsInCycle.some(
+      (b) => b.innings === state.innings && b.over === state.over,
+    );
+    const expectedOver = hasCurrentOverStarted ? state.over + 1 : state.over;
+
+    if (expectedOver >= locked.oversLimit) {
+      throw new PredictionLockedError(
+        `No unstarted over remains in innings ${state.innings}; predictions are locked`,
+      );
+    }
+
     if (input.innings < state.innings) {
       throw new PredictionLockedError(
         `Innings ${input.innings} has already finished; predictions are locked`,
       );
     }
 
+    if (input.innings > state.innings) {
+      throw new PredictionNotEligibleError(
+        `Only the current innings (${state.innings}) is eligible for predictions`,
+      );
+    }
+
     // Lock the moment the FIRST delivery (legal OR illegal) of that over exists.
-    const overStarted = ballsInCycle.some(
-      (b) => b.innings === input.innings && b.over === input.over,
-    );
-    if (overStarted) {
+    if (input.over < expectedOver) {
       throw new PredictionLockedError(
         `Predictions are locked because innings ${input.innings}, over ${input.over} has already started`,
+      );
+    }
+
+    if (input.over > expectedOver) {
+      throw new PredictionNotEligibleError(
+        `Only the next unstarted over (innings ${state.innings}, over ${expectedOver}) is eligible for predictions`,
       );
     }
 
@@ -277,7 +305,8 @@ export async function settleOverPredictionsInTx(
 export async function reconcileUnsettledOvers(
   prisma: PrismaClient,
   matchId?: string,
-): Promise<{ oversSettled: number; predictionsSettled: number }> {
+  options: { onError?: (error: unknown, group: { matchId: string; cycle: number; innings: number; over: number }) => void } = {},
+): Promise<{ oversSettled: number; predictionsSettled: number; failedGroups: number }> {
   const pendingGroups = await prisma.prediction.findMany({
     where: {
       settledAt: null,
@@ -300,64 +329,70 @@ export async function reconcileUnsettledOvers(
 
   let oversSettled = 0;
   let predictionsSettled = 0;
+  let failedGroups = 0;
 
   for (const group of pendingGroups) {
-    const settled = await prisma.$transaction(async (tx) => {
-      const locked = await lockMatchRow(tx, group.matchId);
-      const matchMeta = await tx.match.findUnique({
-        where: { id: group.matchId },
-        select: { teamA: true, teamB: true },
-      });
-      if (!matchMeta) return 0;
+    try {
+      const settled = await prisma.$transaction(async (tx) => {
+        const locked = await lockMatchRow(tx, group.matchId);
+        const matchMeta = await tx.match.findUnique({
+          where: { id: group.matchId },
+          select: { teamA: true, teamB: true },
+        });
+        if (!matchMeta) return 0;
 
-      const cycleBalls = await tx.ball.findMany({
-        where: { matchId: group.matchId, cycle: group.cycle },
-        orderBy: { seq: "asc" },
+        const cycleBalls = await tx.ball.findMany({
+          where: { matchId: group.matchId, cycle: group.cycle },
+          orderBy: { seq: "asc" },
+        });
+
+        const overBalls = cycleBalls.filter(
+          (b) => b.innings === group.innings && b.over === group.over,
+        );
+        if (overBalls.length === 0) {
+          return 0;
+        }
+
+        const legalBallsInOver = overBalls.filter((b) => b.legalBall).length;
+        const state = deriveMatchState({
+          cycle: group.cycle,
+          oversLimit: locked.oversLimit,
+          teamA: matchMeta.teamA,
+          teamB: matchMeta.teamB,
+          status: dbToMatchStatus(locked.status),
+          ballsInCycle: cycleBalls.map(toBallEvent),
+          autoLoop: false,
+        });
+
+        const inningsFinished =
+          group.cycle < locked.cycle ||
+          state.isCycleComplete ||
+          (group.innings === 1 && state.innings === 2);
+
+        if (legalBallsInOver < 6 && !inningsFinished) {
+          return 0;
+        }
+
+        const result = await settleOverPredictionsInTx(tx, {
+          matchId: group.matchId,
+          cycle: group.cycle,
+          innings: group.innings as Innings,
+          over: group.over,
+        });
+        return result.settledCount;
       });
 
-      const overBalls = cycleBalls.filter(
-        (b) => b.innings === group.innings && b.over === group.over,
-      );
-      if (overBalls.length === 0) {
-        return 0;
+      if (settled > 0) {
+        oversSettled += 1;
+        predictionsSettled += settled;
       }
-
-      const legalBallsInOver = overBalls.filter((b) => b.legalBall).length;
-      const state = deriveMatchState({
-        cycle: group.cycle,
-        oversLimit: locked.oversLimit,
-        teamA: matchMeta.teamA,
-        teamB: matchMeta.teamB,
-        status: dbToMatchStatus(locked.status),
-        ballsInCycle: cycleBalls.map(toBallEvent),
-        autoLoop: false,
-      });
-
-      const inningsFinished =
-        group.cycle < locked.cycle ||
-        state.isCycleComplete ||
-        (group.innings === 1 && state.innings === 2);
-
-      if (legalBallsInOver < 6 && !inningsFinished) {
-        return 0;
-      }
-
-      const result = await settleOverPredictionsInTx(tx, {
-        matchId: group.matchId,
-        cycle: group.cycle,
-        innings: group.innings as Innings,
-        over: group.over,
-      });
-      return result.settledCount;
-    });
-
-    if (settled > 0) {
-      oversSettled += 1;
-      predictionsSettled += settled;
+    } catch (error) {
+      failedGroups += 1;
+      options.onError?.(error, group);
     }
   }
 
-  return { oversSettled, predictionsSettled };
+  return { oversSettled, predictionsSettled, failedGroups };
 }
 
 export interface LeaderboardEntry {
