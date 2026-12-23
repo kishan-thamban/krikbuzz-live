@@ -34,6 +34,26 @@ export {
   type RequeueOutboxResult,
 } from "./outbox.js";
 export {
+  createApprovedChatMessage,
+  markOutboxPublishedIfPending,
+  type ChatMessageView,
+  type CreateApprovedChatResult,
+} from "./chat.js";
+export {
+  DuplicatePredictionError,
+  getMatchLeaderboard,
+  InvalidPredictionOverError,
+  PredictionLockedError,
+  reconcileUnsettledOvers,
+  settleOverPredictionsInTx,
+  submitPrediction,
+  toPredictionView,
+  type LeaderboardEntry,
+  type PredictionView,
+  type SettlementResult,
+  type SubmitPredictionInput,
+} from "./predictions.js";
+export {
   PrismaClient,
   Prisma,
   MatchStatus,

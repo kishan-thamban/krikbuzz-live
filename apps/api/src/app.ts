@@ -9,13 +9,20 @@ import { createJwtHelpers } from "./lib/jwt.js";
 import { createErrorHandler, notFoundHandler } from "./middleware/errorHandler.js";
 import { createAdminRouter } from "./routes/admin.js";
 import { createAuthRouter } from "./routes/auth.js";
+import { createChatRouter } from "./routes/chat.js";
 import { createHealthRouter } from "./routes/health.js";
 import { createMatchesRouter } from "./routes/matches.js";
+import { createPredictionsRouter } from "./routes/predictions.js";
+import {
+  createModerationProvider,
+  type ModerationProvider,
+} from "./services/moderation.js";
 
 export interface AppDependencies {
   env: AppEnv;
   prisma: PrismaClient;
   redis: Redis;
+  moderationProvider?: ModerationProvider;
 }
 
 export function createApp(deps: AppDependencies): Express {
@@ -57,6 +64,17 @@ export function createApp(deps: AppDependencies): Express {
     }),
   );
   app.use(createMatchesRouter({ prisma: deps.prisma, jwt }));
+  app.use(createPredictionsRouter({ prisma: deps.prisma, jwt }));
+  app.use(
+    createChatRouter({
+      prisma: deps.prisma,
+      redis: deps.redis,
+      jwt,
+      moderationProvider:
+        deps.moderationProvider ?? createModerationProvider(deps.env),
+      moderationTimeoutMs: deps.env.moderationTimeoutMs,
+    }),
+  );
   app.use(createAdminRouter({ prisma: deps.prisma, jwt }));
 
   app.use(notFoundHandler);

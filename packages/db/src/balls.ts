@@ -22,6 +22,7 @@ import {
   type PrismaClient,
 } from "./generated/prisma/client.js";
 import { advanceMatchNextSeq, lockMatchRow } from "./matchLock.js";
+import { settleOverPredictionsInTx } from "./predictions.js";
 
 export function toBallEvent(ball: Ball): BallEvent {
   return {
@@ -321,6 +322,23 @@ export async function appendNextBall(
         status: nextDbStatus,
       },
     });
+
+    // Automatically settle predictions when an over completes (6 legal balls)
+    // or the innings/cycle ends early (all-out / target chased).
+    const legalBallsInOver = updatedCycleBalls.filter(
+      (b) => b.innings === preState.innings && b.over === preState.over && b.legalBall,
+    ).length;
+    const innings1JustFinished = preState.innings === 1 && postState.innings === 2;
+    const cycleJustCompleted = postState.isCycleComplete;
+
+    if (legalBallsInOver >= 6 || innings1JustFinished || cycleJustCompleted) {
+      await settleOverPredictionsInTx(tx, {
+        matchId: options.matchId,
+        cycle: preState.cycle,
+        innings: preState.innings,
+        over: preState.over,
+      });
+    }
 
     return {
       ball: ballEvent,

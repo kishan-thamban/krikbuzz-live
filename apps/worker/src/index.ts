@@ -1,4 +1,4 @@
-﻿import { createPrismaClient } from "@krikbuzz/db";
+﻿import { createPrismaClient, reconcileUnsettledOvers } from "@krikbuzz/db";
 import { Redis } from "ioredis";
 import { loadWorkerEnv } from "./env.js";
 import { OutboxRelay } from "./outboxRelay.js";
@@ -58,6 +58,20 @@ function main(): void {
       console.error("[sim] error:", err);
     },
   });
+
+  // Restart-safe sweep to settle any completed overs left unsettled before crash/restart.
+  void reconcileUnsettledOvers(prisma)
+    .then((res) => {
+      if (res.predictionsSettled > 0) {
+        console.log(
+          `[predictions] reconciled ${res.predictionsSettled} predictions across ${res.oversSettled} completed over(s).`,
+        );
+        relay.nudge();
+      }
+    })
+    .catch((err) => {
+      console.error("[predictions] startup reconciliation error:", err);
+    });
 
   relay.start();
   simulator.start();

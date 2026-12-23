@@ -3,10 +3,15 @@ import type { Duplex } from "node:stream";
 import { listBallsSince, type PrismaClient } from "@krikbuzz/db";
 import {
   ballStreamEventSchema,
+  chatStreamEventSchema,
   getBallEventKey,
+  getChatEventKey,
   getMatchEventsChannel,
+  leaderboardStreamEventSchema,
   wsQuerySchema,
   type BallStreamEvent,
+  type ChatStreamEvent,
+  type LeaderboardStreamEvent,
 } from "@krikbuzz/shared";
 import type { Redis } from "ioredis";
 import { WebSocket, WebSocketServer } from "ws";
@@ -32,6 +37,8 @@ export interface ConnectedClient {
   matchId: string;
   since: number;
   stream: OrderedClientStream;
+  /** Bounded FIFO dedupe cache for non-ball events (chat/leaderboard); never affects ball `lastSentSeq`. */
+  seenAuxKeys: Set<string>;
   alive: boolean;
 }
 
@@ -254,6 +261,7 @@ export class MatchWebSocketHub {
         since,
         maxBufferSize: this.maxBufferSize,
       }),
+      seenAuxKeys: new Set<string>(),
       alive: true,
     };
 
@@ -417,13 +425,51 @@ export class MatchWebSocketHub {
       return;
     }
 
+    const eventType =
+      typeof parsedJson === "object" && parsedJson !== null
+        ? (parsedJson as { type?: unknown }).type
+        : undefined;
+
+    if (eventType === "chat") {
+      const validatedChat = chatStreamEventSchema.safeParse(parsedJson);
+      if (!validatedChat.success) {
+        this.onInvalidPayload?.(channel, "Invalid chat event schema");
+        return;
+      }
+      const chatEvent = validatedChat.data;
+      if (channel !== getMatchEventsChannel(chatEvent.matchId)) {
+        this.onInvalidPayload?.(channel, "Channel/matchId mismatch");
+        return;
+      }
+      const normalizedChat: ChatStreamEvent = chatEvent.eventId
+        ? chatEvent
+        : { ...chatEvent, eventId: getChatEventKey(chatEvent.id) };
+      this.broadcastAuxEvent(normalizedChat.matchId, normalizedChat.eventId!, normalizedChat);
+      return;
+    }
+
+    if (eventType === "leaderboard") {
+      const validatedLeaderboard = leaderboardStreamEventSchema.safeParse(parsedJson);
+      if (!validatedLeaderboard.success) {
+        this.onInvalidPayload?.(channel, "Invalid leaderboard event schema");
+        return;
+      }
+      const lbEvent = validatedLeaderboard.data;
+      if (channel !== getMatchEventsChannel(lbEvent.matchId)) {
+        this.onInvalidPayload?.(channel, "Channel/matchId mismatch");
+        return;
+      }
+      const key =
+        lbEvent.eventId ??
+        `leaderboard:${lbEvent.matchId}:${lbEvent.cycle ?? 0}:${lbEvent.innings ?? 0}:${lbEvent.over ?? 0}`;
+      const normalizedLb: LeaderboardStreamEvent = { ...lbEvent, eventId: key };
+      this.broadcastAuxEvent(normalizedLb.matchId, key, normalizedLb);
+      return;
+    }
+
     const validated = ballStreamEventSchema.safeParse(parsedJson);
     if (!validated.success) {
-      if (
-        typeof parsedJson === "object" &&
-        parsedJson !== null &&
-        (parsedJson as { type?: unknown }).type === "ball"
-      ) {
+      if (eventType === "ball") {
         this.onInvalidPayload?.(channel, "Invalid ball event schema");
       }
       return;
@@ -444,6 +490,35 @@ export class MatchWebSocketHub {
 
     for (const client of Array.from(room)) {
       this.onBallEventForClient(client, event);
+    }
+  }
+
+  /**
+   * Broadcasts non-ball events (chat, leaderboard) strictly within the match room
+   * using a bounded FIFO dedupe cache. Never modifies ball `lastSentSeq` or replay buffer.
+   */
+  protected broadcastAuxEvent(
+    matchId: string,
+    eventKey: string,
+    payload: ChatStreamEvent | LeaderboardStreamEvent,
+  ): void {
+    const room = this.rooms.get(matchId);
+    if (!room || room.size === 0) return;
+
+    const maxAuxKeys = 500;
+    for (const client of Array.from(room)) {
+      if (client.stream.closed || client.seenAuxKeys.has(eventKey)) {
+        continue;
+      }
+      if (this.sendJsonToClient(client, payload)) {
+        client.seenAuxKeys.add(eventKey);
+        if (client.seenAuxKeys.size > maxAuxKeys) {
+          const oldest = client.seenAuxKeys.values().next().value;
+          if (oldest !== undefined) {
+            client.seenAuxKeys.delete(oldest);
+          }
+        }
+      }
     }
   }
 

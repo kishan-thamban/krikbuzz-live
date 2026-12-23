@@ -24,3 +24,16 @@ export const MATCH_EVENTS_PATTERN = "match:*:events";
 export function getBallEventKey(matchId: string, seq: number): string {
   return `ball:${matchId}:${seq}`;
 }
+
+export function getChatEventKey(messageId: string): string {
+  return `chat:${messageId}`;
+}
+
+export function getLeaderboardEventKey(
+  matchId: string,
+  cycle: number,
+  innings: number,
+  over: number,
+): string {
+  return `leaderboard:${matchId}:${cycle}:${innings}:${over}`;
+}

@@ -52,6 +52,10 @@ export const predictionRequestSchema = z.object({
   bucket: z.enum(PREDICTION_BUCKETS),
 });
 
+export const leaderboardQuerySchema = z.object({
+  cycle: z.coerce.number().int().min(1).optional(),
+});
+
 export const chatRequestSchema = z.object({
   text: z.string().trim().min(1).max(500),
 });
@@ -94,6 +98,31 @@ export const ballStreamEventSchema = z.object({
 });
 
 export type BallStreamEvent = z.infer<typeof ballStreamEventSchema>;
+
+export const chatStreamEventSchema = z.object({
+  type: z.literal("chat"),
+  eventId: z.string().trim().min(1).max(200).optional(),
+  id: z.string().trim().min(1).max(128),
+  matchId: z.string().trim().min(1).max(128),
+  userId: z.string().trim().min(1).max(128),
+  userName: z.string().trim().min(1).max(100),
+  text: z.string().min(1).max(500),
+  createdAt: z.string().min(1),
+});
+
+export type ChatStreamEvent = z.infer<typeof chatStreamEventSchema>;
+
+export const leaderboardStreamEventSchema = z.object({
+  type: z.literal("leaderboard"),
+  eventId: z.string().trim().min(1).max(200).optional(),
+  matchId: z.string().trim().min(1).max(128),
+  cycle: z.number().int().min(1).optional(),
+  innings: z.union([z.literal(1), z.literal(2)]).optional(),
+  over: z.number().int().min(0).optional(),
+  settledCount: z.number().int().min(0).optional(),
+});
+
+export type LeaderboardStreamEvent = z.infer<typeof leaderboardStreamEventSchema>;
 
 export const matchIdParamSchema = z.object({
   id: z.string().trim().min(1).max(128),

@@ -1,0 +1,154 @@
+import { Router, type Router as ExpressRouter } from "express";
+import {
+  createApprovedChatMessage,
+  markOutboxPublishedIfPending,
+  type PrismaClient,
+} from "@krikbuzz/db";
+import {
+  chatRequestSchema,
+  getMatchEventsChannel,
+  matchIdParamSchema,
+  type ChatRequest,
+} from "@krikbuzz/shared";
+import type { Redis } from "ioredis";
+import { AppError } from "../lib/errors.js";
+import type { JwtHelpers } from "../lib/jwt.js";
+import { createAuthMiddleware } from "../middleware/auth.js";
+import { consumeRateLimit } from "../middleware/rateLimit.js";
+import { validateBody } from "../middleware/validate.js";
+import {
+  runModerationSafely,
+  type ModerationProvider,
+} from "../services/moderation.js";
+
+const CHAT_RATE_LIMIT = 5;
+const CHAT_RATE_WINDOW_SECONDS = 10;
+
+function parseMatchId(raw: unknown): string {
+  const parsed = matchIdParamSchema.safeParse({ id: raw });
+  if (!parsed.success) {
+    throw new AppError(400, "Invalid match ID", "INVALID_MATCH_ID");
+  }
+  return parsed.data.id;
+}
+
+export function createChatRouter(deps: {
+  prisma: PrismaClient;
+  redis: Redis;
+  jwt: JwtHelpers;
+  moderationProvider: ModerationProvider;
+  moderationTimeoutMs: number;
+}): ExpressRouter {
+  const router = Router();
+  const { requireAuth, requireRole } = createAuthMiddleware({
+    jwt: deps.jwt,
+    prisma: deps.prisma,
+  });
+
+  router.post(
+    "/api/matches/:id/chat",
+    requireAuth,
+    requireRole("fan"),
+    validateBody(chatRequestSchema),
+    async (req, res, next) => {
+      try {
+        const matchId = parseMatchId(req.params["id"]);
+        const body = req.body as ChatRequest;
+        const user = req.user;
+        if (!user) {
+          next(new AppError(401, "Authentication required", "UNAUTHORIZED"));
+          return;
+        }
+
+        const match = await deps.prisma.match.findUnique({
+          where: { id: matchId },
+          select: { id: true },
+        });
+        if (!match) {
+          next(new AppError(404, "Match not found", "MATCH_NOT_FOUND"));
+          return;
+        }
+
+        // Cross-instance rate limit via Redis atomic Lua script: 5 msgs / 10s / user.
+        const rateLimit = await consumeRateLimit(
+          deps.redis,
+          `rl:chat:user:${user.id}`,
+          CHAT_RATE_LIMIT,
+          CHAT_RATE_WINDOW_SECONDS,
+        );
+        if (!rateLimit.allowed) {
+          res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
+          res.status(429).json({
+            error: "Rate limit exceeded. Maximum 5 chat messages per 10 seconds.",
+          });
+          return;
+        }
+
+        // Moderate BEFORE persisting or broadcasting. Fail closed on error/outage.
+        const decision = await runModerationSafely(
+          deps.moderationProvider,
+          body.text,
+          deps.moderationTimeoutMs,
+        );
+
+        if (decision.status === "blocked") {
+          next(
+            new AppError(
+              422,
+              "Message blocked by moderation policy",
+              "MODERATION_BLOCKED",
+              { reason: decision.reason },
+            ),
+          );
+          return;
+        }
+
+        if (decision.status === "unavailable") {
+          next(
+            new AppError(
+              503,
+              "Chat moderation is temporarily unavailable. Please try again later.",
+              "MODERATION_UNAVAILABLE",
+            ),
+          );
+          return;
+        }
+
+        // Persist message + non-ball OutboxEvent atomically before publishing.
+        const created = await createApprovedChatMessage(deps.prisma, {
+          matchId,
+          userId: user.id,
+          userName: user.name,
+          text: body.text,
+        });
+
+        // Fast-path Redis broadcast; if publish fails, the PENDING OutboxEvent
+        // ensures the worker relay delivers it reliably.
+        try {
+          await deps.redis.publish(
+            getMatchEventsChannel(matchId),
+            JSON.stringify(created.streamEvent),
+          );
+          await markOutboxPublishedIfPending(deps.prisma, created.outboxEventId);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: "warn",
+              event: "chat_fast_publish_failed",
+              matchId,
+              messageId: created.message.id,
+              outboxId: created.outboxEventId,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+
+        res.status(201).json({ message: created.message });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  return router;
+}

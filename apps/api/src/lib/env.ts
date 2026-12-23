@@ -67,6 +67,8 @@ const rawEnvSchema = z.object({
   AUTH_LOGIN_RATE_LIMIT: z.coerce.number().int().min(1).default(20),
   AUTH_LOGIN_FAIL_LIMIT: z.coerce.number().int().min(1).default(10),
   AUTH_RATE_WINDOW_SEC: z.coerce.number().int().min(1).default(900),
+  MODERATION_PROVIDER: z.enum(["unconfigured"]).default("unconfigured"),
+  MODERATION_TIMEOUT_MS: z.coerce.number().int().min(100).max(15000).default(3000),
 });
 
 export interface AppEnv {
@@ -84,6 +86,8 @@ export interface AppEnv {
     readonly loginFailLimit: number;
     readonly windowSeconds: number;
   };
+  readonly moderationProvider: "unconfigured";
+  readonly moderationTimeoutMs: number;
 }
 
 export function loadEnv(
@@ -152,5 +156,7 @@ export function loadEnv(
       loginFailLimit: data.AUTH_LOGIN_FAIL_LIMIT,
       windowSeconds: data.AUTH_RATE_WINDOW_SEC,
     }),
+    moderationProvider: data.MODERATION_PROVIDER,
+    moderationTimeoutMs: data.MODERATION_TIMEOUT_MS,
   });
 }
