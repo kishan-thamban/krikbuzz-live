@@ -1,0 +1,394 @@
+import http, { type Server as HttpServer } from "node:http";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import request from "supertest";
+import {
+  appendNextBall,
+  createPrismaClient,
+  MatchStatus,
+  OutboxStatus,
+  UserRole,
+} from "@krikbuzz/db";
+import { getMatchEventsChannel } from "@krikbuzz/shared";
+import type { Redis } from "ioredis";
+import { WebSocket } from "ws";
+import { createApp } from "../app.js";
+import { createJwtHelpers } from "../lib/jwt.js";
+import { hashPassword } from "../lib/password.js";
+import { createRedisClient } from "../lib/redis.js";
+import {
+  UnconfiguredModerationProvider,
+  type ModerationProvider,
+} from "../services/moderation.js";
+import { MatchWebSocketHub } from "../ws/hub.js";
+import { createTestContext, type TestContext } from "./clients.js";
+
+const allowModeration: ModerationProvider = {
+  name: "fake-allow",
+  async moderate() {
+    return { status: "allowed" };
+  },
+};
+
+const blockModeration: ModerationProvider = {
+  name: "fake-block",
+  async moderate() {
+    return { status: "blocked", reason: "Abusive language" };
+  },
+};
+
+const unavailableModeration: ModerationProvider = {
+  name: "fake-unavailable",
+  async moderate() {
+    return { status: "unavailable", reason: "Provider down" };
+  },
+};
+
+const throwingModeration: ModerationProvider = {
+  name: "fake-throw",
+  async moderate() {
+    throw new Error("Network failure");
+  },
+};
+
+function openWs(url: string): Promise<{
+  ws: WebSocket;
+  messages: Array<{ type: string; id?: string; seq?: number; text?: string; matchId?: string }>;
+  waitForCount: (
+    count: number,
+    timeoutMs?: number,
+  ) => Promise<Array<{ type: string; id?: string; seq?: number; text?: string; matchId?: string }>>;
+}> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const messages: Array<{
+      type: string;
+      id?: string;
+      seq?: number;
+      text?: string;
+      matchId?: string;
+    }> = [];
+    ws.on("message", (data) => {
+      messages.push(JSON.parse(data.toString()));
+    });
+    ws.once("open", () => {
+      resolve({
+        ws,
+        messages,
+        waitForCount(count, timeoutMs = 4000) {
+          return new Promise((res, rej) => {
+            if (messages.length >= count) {
+              res(messages.slice(0, count));
+              return;
+            }
+            const timer = setTimeout(() => {
+              ws.off("message", onMsg);
+              rej(new Error(`Timed out waiting for ${count} messages (got ${messages.length})`));
+            }, timeoutMs);
+            const onMsg = () => {
+              if (messages.length >= count) {
+                clearTimeout(timer);
+                ws.off("message", onMsg);
+                res(messages.slice(0, count));
+              }
+            };
+            ws.on("message", onMsg);
+          });
+        },
+      });
+    });
+    ws.once("error", reject);
+  });
+}
+
+describe("moderated realtime fan chat", () => {
+  let ctx: TestContext;
+  let fanToken: string;
+  let adminToken: string;
+  let fanId: string;
+  const cleanups: Array<() => Promise<void>> = [];
+
+  beforeAll(() => {
+    ctx = createTestContext();
+  });
+
+  beforeEach(async () => {
+    await ctx.prisma.outboxEvent.deleteMany({});
+    await ctx.prisma.chatMessage.deleteMany({});
+    await ctx.prisma.ball.deleteMany({});
+    await ctx.prisma.match.deleteMany({});
+    await ctx.prisma.user.deleteMany({});
+    await ctx.redis.flushdb();
+
+    await ctx.prisma.match.createMany({
+      data: [
+        { id: "demo", name: "Demo", teamA: "India", teamB: "Australia", status: MatchStatus.LIVE, nextSeq: 1, cycle: 1 },
+        { id: "other", name: "Other", teamA: "England", teamB: "SA", status: MatchStatus.LIVE, nextSeq: 1, cycle: 1 },
+      ],
+    });
+
+    const jwtHelpers = createJwtHelpers(ctx.env);
+    const pw = await hashPassword("Password123!");
+    const fan = await ctx.prisma.user.create({
+      data: { email: "fan@chat.local", name: "Rohan", passwordHash: pw, role: UserRole.FAN },
+    });
+    const admin = await ctx.prisma.user.create({
+      data: { email: "admin@chat.local", name: "Admin", passwordHash: pw, role: UserRole.ADMIN },
+    });
+
+    fanId = fan.id;
+    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan" });
+    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin" });
+  });
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  afterAll(async () => {
+    await ctx.cleanup();
+  });
+
+  it("enforces FAN auth, input validation, and match existence", async () => {
+    const app = createApp({ ...ctx, moderationProvider: allowModeration });
+
+    expect(
+      (await request(app).post("/api/matches/demo/chat").send({ text: "Hi!" })).status,
+    ).toBe(401);
+
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${adminToken}`)
+          .send({ text: "Hi!" })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "   " })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "x".repeat(501) })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/missing/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "Hello" })
+      ).status,
+    ).toBe(404);
+  });
+
+  it("blocks abusive messages with 422 and fails closed (503) without persisting or broadcasting", async () => {
+    const redisSub = createRedisClient(ctx.env.redisUrl);
+    const server: HttpServer = http.createServer(
+      createApp({ ...ctx, moderationProvider: blockModeration }),
+    );
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const port = (server.address() as { port: number }).port;
+    const hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub,
+      heartbeatIntervalMs: 0,
+    });
+    cleanups.push(async () => {
+      await hub.close();
+      await new Promise<void>((res) => server.close(() => res()));
+      await redisSub.quit();
+    });
+
+    const wsClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Blocked -> 422
+    const blockedRes = await request(server)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "bad message" });
+    expect(blockedRes.status).toBe(422);
+
+    // Unavailable provider -> 503
+    const unavailApp = createApp({ ...ctx, moderationProvider: unavailableModeration });
+    expect(
+      (
+        await request(unavailApp)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "hello" })
+      ).status,
+    ).toBe(503);
+
+    // Throwing provider -> 503
+    const throwingApp = createApp({ ...ctx, moderationProvider: throwingModeration });
+    expect(
+      (
+        await request(throwingApp)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "hello" })
+      ).status,
+    ).toBe(503);
+
+    // Default UnconfiguredModerationProvider -> 503 (fail closed!)
+    const defaultApp = createApp({
+      ...ctx,
+      moderationProvider: new UnconfiguredModerationProvider(),
+    });
+    expect(
+      (
+        await request(defaultApp)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "hello" })
+      ).status,
+    ).toBe(503);
+
+    // Nothing persisted, nothing broadcast!
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await ctx.prisma.chatMessage.count()).toBe(0);
+    expect(await ctx.prisma.outboxEvent.count()).toBe(0);
+    expect(wsClient.messages).toHaveLength(0);
+
+    wsClient.ws.close();
+  });
+
+  it("enforces 5 messages per user per 10 seconds across two API instances", async () => {
+    const appA = createApp({ ...ctx, moderationProvider: allowModeration });
+    const appB = createApp({ ...ctx, moderationProvider: allowModeration });
+
+    // Alternate across two independent Express instances sharing Redis DB /1
+    for (let i = 1; i <= 5; i++) {
+      const target = i % 2 === 1 ? appA : appB;
+      const res = await request(target)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: `Message ${i}` });
+      expect(res.status).toBe(201);
+    }
+
+    const sixth = await request(appB)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Message 6" });
+    expect(sixth.status).toBe(429);
+    expect(Number(sixth.headers["retry-after"])).toBeGreaterThan(0);
+
+    expect(await ctx.prisma.chatMessage.count()).toBe(5);
+  });
+
+  it("persists, broadcasts across instances with match isolation, dedupes, and does not affect ball seq", async () => {
+    const prismaA = createPrismaClient(ctx.env.databaseUrl);
+    const prismaB = createPrismaClient(ctx.env.databaseUrl);
+    const redisA: Redis = createRedisClient(ctx.env.redisUrl);
+    const redisB: Redis = createRedisClient(ctx.env.redisUrl);
+    const redisSubB: Redis = createRedisClient(ctx.env.redisUrl);
+
+    const serverA = http.createServer(
+      createApp({ env: ctx.env, prisma: prismaA, redis: redisA, moderationProvider: allowModeration }),
+    );
+    const serverB = http.createServer(
+      createApp({ env: ctx.env, prisma: prismaB, redis: redisB, moderationProvider: allowModeration }),
+    );
+    await Promise.all([
+      new Promise<void>((res) => serverA.listen(0, "127.0.0.1", res)),
+      new Promise<void>((res) => serverB.listen(0, "127.0.0.1", res)),
+    ]);
+    const portB = (serverB.address() as { port: number }).port;
+    const hubB = new MatchWebSocketHub({
+      server: serverB,
+      prisma: prismaB,
+      redisSub: redisSubB,
+      heartbeatIntervalMs: 0,
+    });
+
+    cleanups.push(async () => {
+      await hubB.close();
+      await Promise.all([
+        new Promise<void>((res) => serverA.close(() => res())),
+        new Promise<void>((res) => serverB.close(() => res())),
+      ]);
+      await redisSubB.quit();
+      await redisA.quit();
+      await redisB.quit();
+      await prismaA.$disconnect();
+      await prismaB.$disconnect();
+    });
+
+    const demoClientB = await openWs(`ws://127.0.0.1:${portB}/ws?matchId=demo&since=0`);
+    const otherClientB = await openWs(`ws://127.0.0.1:${portB}/ws?matchId=other&since=0`);
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Post chat on Instance A -> WS client on Instance B receives it
+    const chatRes = await request(serverA)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "What a cover drive!" });
+    expect(chatRes.status).toBe(201);
+    expect(chatRes.body.message).toMatchObject({
+      matchId: "demo",
+      userId: fanId,
+      userName: "Rohan",
+      text: "What a cover drive!",
+    });
+
+    const [chatMsg] = await demoClientB.waitForCount(1);
+    expect(chatMsg).toMatchObject({
+      type: "chat",
+      matchId: "demo",
+      id: chatRes.body.message.id,
+      text: "What a cover drive!",
+    });
+
+    // Outbox marked PUBLISHED after fast-path publish
+    const outbox = await ctx.prisma.outboxEvent.findFirst({
+      where: { aggregateId: chatRes.body.message.id },
+    });
+    expect(outbox?.status).toBe(OutboxStatus.PUBLISHED);
+    expect(outbox?.seq).toBeNull();
+
+    // Duplicate Redis publication of same chat message is deduplicated on WS client
+    await ctx.redis.publish(
+      getMatchEventsChannel("demo"),
+      JSON.stringify({ type: "chat", ...chatRes.body.message }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    expect(demoClientB.messages).toHaveLength(1);
+    expect(otherClientB.messages).toHaveLength(0);
+
+    // Ball event seq=1 still arrives cleanly (chat did NOT touch ball lastSentSeq!)
+    const b1 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    await ctx.redis.publish(
+      getMatchEventsChannel("demo"),
+      JSON.stringify({ type: "ball", ...b1.ball }),
+    );
+
+    const both = await demoClientB.waitForCount(2);
+    expect(both[0]?.type).toBe("chat");
+    expect(both[1]).toMatchObject({ type: "ball", seq: 1 });
+    expect(otherClientB.messages).toHaveLength(0);
+
+    demoClientB.ws.close();
+    otherClientB.ws.close();
+  });
+});
