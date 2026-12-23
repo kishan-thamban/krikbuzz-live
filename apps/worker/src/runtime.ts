@@ -4,7 +4,7 @@ import { Redis } from "ioredis";
 import { CommentaryWorker } from "./commentary.js";
 import type { WorkerEnv } from "./env.js";
 import { OutboxRelay } from "./outboxRelay.js";
-import { DemoMatchSimulator } from "./simulator.js";
+import { DemoMatchSimulator, type SimulatorMetrics } from "./simulator.js";
 
 export type WorkerComponent =
   | "simulator"
@@ -12,17 +12,26 @@ export type WorkerComponent =
   | "commentary"
   | "reconciliation";
 
+export interface WorkerRuntimeMetrics extends SimulatorMetrics {
+  outboxPolls: number;
+  outboxPublished: number;
+  reconcileRuns: number;
+}
+
 export interface WorkerRuntimeStatus {
   running: boolean;
+  paused: boolean;
   isSimulatorLeader: boolean;
   commentaryEnabled: boolean;
   lastError: { component: WorkerComponent; message: string; at: string } | null;
   lastBallSeq: number | null;
   startedAt: string;
+  metrics: WorkerRuntimeMetrics;
 }
 
 export interface WorkerRuntime {
   readonly status: () => WorkerRuntimeStatus;
+  readonly notifyActivity: () => void;
   readonly stop: () => Promise<void>;
 }
 
@@ -34,6 +43,8 @@ export interface StartWorkerRuntimeOptions {
   redis?: Redis;
   /** Optional shared LLM client. */
   llmClient?: LlmClient | null;
+  /** Returns true when active viewers (e.g., WebSocket clients) are connected. */
+  hasActiveViewers?: () => boolean;
   reconcileIntervalMs?: number;
   onError?: (component: WorkerComponent, error: unknown) => void;
 }
@@ -79,6 +90,7 @@ export function startWorkerRuntime(
   let running = true;
   let lastError: WorkerRuntimeStatus["lastError"] = null;
   let lastBallSeq: number | null = null;
+  let reconcileRuns = 0;
   const startedAt = new Date().toISOString();
 
   const recordError = (component: WorkerComponent, err: unknown): void => {
@@ -148,6 +160,8 @@ export function startWorkerRuntime(
     matchId: env.demoMatchId,
     intervalMs: env.simulatorIntervalMs,
     lockTtlMs: env.simulatorLockTtlMs,
+    idlePauseMs: env.simulatorIdlePauseMs,
+    hasActiveViewers: options.hasActiveViewers,
     onBallAppended: ({ ball, scoreboard }) => {
       lastBallSeq = ball.seq;
       const score =
@@ -165,10 +179,33 @@ export function startWorkerRuntime(
     },
   });
 
+  const isIdle = (): boolean =>
+    simulator.isPaused && !(options.hasActiveViewers?.() ?? false);
+
+  // Wrap background relay timer: skip idle SQL polling while paused with no viewers
+  // so Neon can scale to zero cleanly. Any write or activity triggers `relay.nudge()`.
+  let relayTimer: NodeJS.Timeout | null = null;
+  const startRelayLoop = (): void => {
+    const schedule = () => {
+      if (!running) return;
+      relayTimer = setTimeout(() => {
+        if (!running) return;
+        if (isIdle()) {
+          schedule();
+          return;
+        }
+        void relay.tick().finally(schedule);
+      }, env.outboxPollIntervalMs);
+    };
+    void relay.tick().finally(schedule);
+  };
+
   let reconciling = false;
-  const runReconciliation = async (): Promise<void> => {
+  const runReconciliation = async (force = false): Promise<void> => {
     if (!running || reconciling) return;
+    if (!force && isIdle()) return;
     reconciling = true;
+    reconcileRuns += 1;
     try {
       const res = await reconcileUnsettledOvers(prisma, undefined, {
         onError: (err, group) => {
@@ -191,17 +228,30 @@ export function startWorkerRuntime(
     }
   };
 
-  void runReconciliation();
+  void runReconciliation(true);
+  const reconcileIntervalMs = options.reconcileIntervalMs ?? env.reconcileIntervalMs;
   const reconcileInterval = setInterval(() => {
     void runReconciliation();
-  }, options.reconcileIntervalMs ?? 30_000);
+  }, reconcileIntervalMs);
 
-  relay.start();
+  // Enable relay.nudge() while driving the fallback timer ourselves so idle
+  // polling pauses cleanly when zero viewers are connected.
+  relay.start({ enableTimer: false });
+  startRelayLoop();
   commentaryWorker?.start();
   simulator.start();
   console.log(
-    `Krikbuzz Live Worker started (demo match "${env.demoMatchId}", interval ${env.simulatorIntervalMs}ms, outbox poll ${env.outboxPollIntervalMs}ms, commentary ${commentaryWorker ? "enabled" : "disabled"}).`,
+    `Krikbuzz Live Worker started (demo="${env.demoMatchId}", sim=${env.simulatorIntervalMs}ms, lockTtl=${env.simulatorLockTtlMs}ms, idlePause=${env.simulatorIdlePauseMs}ms, outboxPoll=${env.outboxPollIntervalMs}ms, reconcile=${reconcileIntervalMs}ms, commentary=${commentaryWorker ? "enabled" : "disabled"}).`,
   );
+
+  const notifyActivity = (): void => {
+    const wasPaused = simulator.isPaused;
+    simulator.notifyActivity();
+    if (wasPaused) {
+      relay.nudge();
+      void runReconciliation(true);
+    }
+  };
 
   let stopped = false;
   const stop = async (): Promise<void> => {
@@ -209,6 +259,10 @@ export function startWorkerRuntime(
     stopped = true;
     running = false;
     clearInterval(reconcileInterval);
+    if (relayTimer) {
+      clearTimeout(relayTimer);
+      relayTimer = null;
+    }
     await simulator.stop();
     await commentaryWorker?.stop();
     await relay.stop();
@@ -224,14 +278,26 @@ export function startWorkerRuntime(
   };
 
   return {
-    status: () => ({
-      running,
-      isSimulatorLeader: simulator.leader,
-      commentaryEnabled: Boolean(commentaryWorker),
-      lastError,
-      lastBallSeq,
-      startedAt,
-    }),
+    status: () => {
+      const simMetrics = simulator.metrics;
+      const relayMetrics = relay.metrics;
+      return {
+        running,
+        paused: simulator.isPaused,
+        isSimulatorLeader: simulator.leader,
+        commentaryEnabled: Boolean(commentaryWorker),
+        lastError,
+        lastBallSeq,
+        startedAt,
+        metrics: {
+          ...simMetrics,
+          outboxPolls: relayMetrics.polls,
+          outboxPublished: relayMetrics.published,
+          reconcileRuns,
+        },
+      };
+    },
+    notifyActivity,
     stop,
   };
 }

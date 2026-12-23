@@ -11,12 +11,14 @@ const workerEnvSchema = z.object({
   REDIS_URL: z.string().trim().min(1).optional(),
   DEMO_MATCH_ID: z.string().trim().min(1).max(128).default("demo"),
   SIMULATOR_INTERVAL_MS: z.coerce.number().int().min(100).max(3000).default(2500),
-  SIMULATOR_LOCK_TTL_MS: z.coerce.number().int().min(1000).max(60000).default(10000),
-  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(10000).default(250),
+  SIMULATOR_LOCK_TTL_MS: z.coerce.number().int().min(1000).max(120000).default(30000),
+  SIMULATOR_IDLE_PAUSE_MS: z.coerce.number().int().min(0).max(3600000).default(0),
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(60000).default(10000),
   OUTBOX_LEASE_SECONDS: z.coerce.number().int().min(1).max(300).default(30),
   OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(5),
   OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().min(50).max(60000).default(500),
   OUTBOX_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
+  RECONCILE_INTERVAL_MS: z.coerce.number().int().min(5000).max(600000).default(120000),
   COMMENTARY_ENABLED: z
     .enum(["true", "false"])
     .default("false")
@@ -37,11 +39,13 @@ export interface WorkerEnv {
   readonly demoMatchId: string;
   readonly simulatorIntervalMs: number;
   readonly simulatorLockTtlMs: number;
+  readonly simulatorIdlePauseMs: number;
   readonly outboxPollIntervalMs: number;
   readonly outboxLeaseSeconds: number;
   readonly outboxMaxAttempts: number;
   readonly outboxBackoffBaseMs: number;
   readonly outboxRetentionDays: number;
+  readonly reconcileIntervalMs: number;
   readonly commentary: {
     readonly enabled: boolean;
     readonly pollIntervalMs: number;
@@ -117,11 +121,13 @@ export function loadWorkerEnv(
     demoMatchId: data.DEMO_MATCH_ID,
     simulatorIntervalMs: data.SIMULATOR_INTERVAL_MS,
     simulatorLockTtlMs: data.SIMULATOR_LOCK_TTL_MS,
+    simulatorIdlePauseMs: data.SIMULATOR_IDLE_PAUSE_MS,
     outboxPollIntervalMs: data.OUTBOX_POLL_INTERVAL_MS,
     outboxLeaseSeconds: data.OUTBOX_LEASE_SECONDS,
     outboxMaxAttempts: data.OUTBOX_MAX_ATTEMPTS,
     outboxBackoffBaseMs: data.OUTBOX_BACKOFF_BASE_MS,
     outboxRetentionDays: data.OUTBOX_RETENTION_DAYS,
+    reconcileIntervalMs: data.RECONCILE_INTERVAL_MS,
     commentary: Object.freeze({
       enabled: data.COMMENTARY_ENABLED,
       pollIntervalMs: data.COMMENTARY_POLL_INTERVAL_MS,

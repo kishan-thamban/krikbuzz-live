@@ -59,7 +59,10 @@ export class OutboxRelay {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private ticking = false;
+  private pendingNudge = false;
   private lastPruneAt = 0;
+  private pollsCount = 0;
+  private publishedTotal = 0;
 
   constructor(options: OutboxRelayOptions) {
     this.prisma = options.prisma;
@@ -74,6 +77,10 @@ export class OutboxRelay {
     this.pruneEveryMs = options.pruneEveryMs ?? 60 * 60 * 1000;
     this.onPublished = options.onPublished;
     this.onError = options.onError;
+  }
+
+  public get metrics(): { polls: number; published: number } {
+    return { polls: this.pollsCount, published: this.publishedTotal };
   }
 
   private async publishOne(
@@ -95,6 +102,7 @@ export class OutboxRelay {
       const marked = await markOutboxPublished(this.prisma, fence);
       if (marked) {
         stats.published += 1;
+        this.publishedTotal += 1;
         this.onPublished?.(event, channel);
       } else {
         stats.staleLeaseIgnored += 1;
@@ -143,6 +151,7 @@ export class OutboxRelay {
 
     if (this.ticking) return stats;
     this.ticking = true;
+    this.pollsCount += 1;
 
     try {
       const claimOpts = {
@@ -175,19 +184,33 @@ export class OutboxRelay {
       this.onError?.(error);
     } finally {
       this.ticking = false;
+      if (this.pendingNudge && this.running) {
+        this.pendingNudge = false;
+        void this.tick();
+      }
     }
 
     return stats;
   }
 
   nudge(): void {
-    if (!this.running || this.ticking) return;
+    if (!this.running) return;
+    if (this.ticking) {
+      // Never drop a nudge that arrives during an in-flight tick — crucial with
+      // longer fallback poll intervals (e.g., 10s on free tier).
+      this.pendingNudge = true;
+      return;
+    }
     void this.tick();
   }
 
-  start(): void {
+  start(options: { enableTimer?: boolean } = {}): void {
     if (this.running) return;
     this.running = true;
+
+    if (options.enableTimer === false) {
+      return;
+    }
 
     const scheduleNext = () => {
       if (!this.running) return;
@@ -201,6 +224,7 @@ export class OutboxRelay {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.pendingNudge = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;

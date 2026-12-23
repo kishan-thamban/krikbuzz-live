@@ -29,6 +29,8 @@ export interface AppDependencies {
   moderationProvider?: ModerationProvider;
   askService?: AskMatchService;
   getWorkerStatus?: () => HealthWorkerStatus;
+  /** Invoked on match API traffic (NOT health checks) to resume an idle-paused simulator. */
+  onMatchActivity?: () => void;
 }
 
 export function createApp(deps: AppDependencies): Express {
@@ -85,6 +87,13 @@ export function createApp(deps: AppDependencies): Express {
       llm: llmClient,
       timeoutMs: deps.env.llm?.timeoutMs ?? 5000,
     });
+
+  if (deps.onMatchActivity) {
+    app.use("/api/matches", (_req, _res, next) => {
+      deps.onMatchActivity?.();
+      next();
+    });
+  }
 
   app.use(createMatchesRouter({ prisma: deps.prisma, jwt }));
   app.use(createPredictionsRouter({ prisma: deps.prisma, jwt }));

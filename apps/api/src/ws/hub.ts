@@ -31,6 +31,8 @@ export interface MatchWebSocketHubOptions {
   gapRetryMs?: number;
   maxGapRetries?: number;
   onInvalidPayload?: (channel: string, reason: string) => void;
+  /** Invoked when a validated client connects (used to resume idle-paused simulator). */
+  onClientActivity?: () => void;
   /** Optional hook invoked right after Redis subscribe and before DB replay query (used for deterministic race tests). */
   onBeforeReplayQuery?: (matchId: string, since: number) => Promise<void> | void;
 }
@@ -72,6 +74,7 @@ export class MatchWebSocketHub {
   protected readonly gapRetryMs: number;
   protected readonly maxGapRetries: number;
   protected readonly onInvalidPayload?: (channel: string, reason: string) => void;
+  protected readonly onClientActivity?: () => void;
   protected readonly onBeforeReplayQuery?: (
     matchId: string,
     since: number,
@@ -98,6 +101,7 @@ export class MatchWebSocketHub {
     this.gapRetryMs = options.gapRetryMs ?? 100;
     this.maxGapRetries = options.maxGapRetries ?? 10;
     this.onInvalidPayload = options.onInvalidPayload;
+    this.onClientActivity = options.onClientActivity;
     this.onBeforeReplayQuery = options.onBeforeReplayQuery;
 
     this.wss = new WebSocketServer({
@@ -283,6 +287,7 @@ export class MatchWebSocketHub {
     });
 
     this.registerClient(client);
+    this.onClientActivity?.();
     void this.startInitialReplay(client);
   }
 

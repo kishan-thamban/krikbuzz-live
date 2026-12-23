@@ -531,4 +531,190 @@ describe("demo simulator and transactional outbox relay", () => {
 
     await redisSub.unsubscribe(channel);
   });
+
+  it("renews simulator lock at ~TTL/2 and drops leadership cleanly if lock is lost", async () => {
+    let fakeNow = 1_000_000;
+    const sim = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 3000,
+      lockTtlMs: 30_000,
+      lockRenewIntervalMs: 15_000,
+      ownerId: "leader-renew-test",
+      now: () => fakeNow,
+      rng: () => 0.1,
+    });
+
+    // Tick 1 (t=0): acquires lock, does not renew yet
+    expect((await sim.tick())?.ball.seq).toBe(1);
+    expect(sim.metrics.lockAcquires).toBe(1);
+    expect(sim.metrics.lockRenewals).toBe(0);
+
+    // Ticks at t=3s, t=6s, t=12s: skip Redis renew!
+    fakeNow += 3_000;
+    expect((await sim.tick())?.ball.seq).toBe(2);
+    fakeNow += 9_000;
+    expect((await sim.tick())?.ball.seq).toBe(3);
+    expect(sim.metrics.lockRenewals).toBe(0);
+
+    // Tick at t=15s: crosses TTL/2, renews lock once
+    fakeNow += 3_000;
+    expect((await sim.tick())?.ball.seq).toBe(4);
+    expect(sim.metrics.lockRenewals).toBe(1);
+
+    // Simulate another worker taking over the lock after expiry
+    await redis.set(`sim:lock:${matchId}`, "other-leader", "PX", 30_000);
+    fakeNow += 15_000;
+    const aborted = await sim.tick();
+    expect(aborted).toBeNull();
+    expect(sim.leader).toBe(false);
+    expect(await prisma.ball.count({ where: { matchId } })).toBe(4);
+
+    // Original leader cannot re-acquire while other-leader holds it
+    expect(await sim.tick()).toBeNull();
+
+    // Once other-leader lock expires/clears, takeover succeeds seamlessly
+    await redis.del(`sim:lock:${matchId}`);
+    expect((await sim.tick())?.ball.seq).toBe(5);
+    expect(sim.leader).toBe(true);
+    await sim.stop();
+  });
+
+  it("initializes demo match once on leadership and recovers if match row is removed", async () => {
+    const sim = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 3000,
+      lockTtlMs: 30_000,
+      ownerId: "leader-recover",
+      rng: () => 0.1,
+    });
+
+    let upsertCalls = 0;
+    const origEnsure = sim.ensureDemoMatchExists.bind(sim);
+    sim.ensureDemoMatchExists = async () => {
+      upsertCalls += 1;
+      await origEnsure();
+    };
+
+    expect((await sim.tick())?.ball.seq).toBe(1);
+    expect((await sim.tick())?.ball.seq).toBe(2);
+    expect((await sim.tick())?.ball.seq).toBe(3);
+    expect(upsertCalls).toBe(1);
+
+    // Unexpectedly delete match row; simulator detects MatchNotFoundError and recovers
+    await prisma.outboxEvent.deleteMany({});
+    await prisma.ball.deleteMany({});
+    await prisma.match.delete({ where: { id: matchId } });
+
+    const recovered = await sim.tick();
+    expect(recovered?.ball.seq).toBe(1);
+    expect(upsertCalls).toBe(2);
+    expect(sim.metrics.matchRecoveries).toBe(1);
+    await sim.stop();
+  });
+
+  it("pauses after idle timeout releasing lock, keeps running with viewers, and resumes on activity", async () => {
+    let fakeNow = 2_000_000;
+    let viewers = 0;
+    const sim = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 3000,
+      lockTtlMs: 30_000,
+      idlePauseMs: 300_000,
+      hasActiveViewers: () => viewers > 0,
+      now: () => fakeNow,
+      ownerId: "leader-idle",
+      rng: () => 0.1,
+    });
+
+    expect((await sim.tick())?.ball.seq).toBe(1);
+    expect(sim.isPaused).toBe(false);
+    expect(sim.leader).toBe(true);
+
+    // Active viewer present past 5 min -> keeps ticking!
+    viewers = 1;
+    fakeNow += 310_000;
+    expect((await sim.tick())?.ball.seq).toBe(2);
+    expect(sim.isPaused).toBe(false);
+
+    // Viewer disconnects; after 5 min idle -> pauses & releases lock cleanly
+    viewers = 0;
+    fakeNow += 300_000;
+    expect(await sim.tick()).toBeNull();
+    expect(sim.isPaused).toBe(true);
+    expect(sim.leader).toBe(false);
+    expect(await redis.get(`sim:lock:${matchId}`)).toBeNull();
+    expect(sim.metrics.idlePauses).toBe(1);
+
+    // Subsequent ticks while paused do nothing (zero DB/Redis work)
+    fakeNow += 60_000;
+    expect(await sim.tick()).toBeNull();
+    expect(await prisma.ball.count({ where: { matchId } })).toBe(2);
+
+    // New viewer/API activity resumes cleanly without resetting seq
+    sim.notifyActivity();
+    expect(sim.isPaused).toBe(false);
+    expect(sim.metrics.idleResumes).toBe(1);
+    expect((await sim.tick())?.ball.seq).toBe(3);
+    await sim.stop();
+  });
+
+  it("queues a follow-up outbox tick when nudge() arrives during an in-flight tick", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    const b1 = await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    let publishCount = 0;
+    let triggerNudgeDuringFirstPublish = true;
+    let b2Created = false;
+    const relayRef: { current: OutboxRelay | null } = { current: null };
+
+    const relay = new OutboxRelay({
+      prisma,
+      redis: {
+        async publish() {
+          publishCount += 1;
+          if (triggerNudgeDuringFirstPublish) {
+            triggerNudgeDuringFirstPublish = false;
+            await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.2 });
+            b2Created = true;
+            // Nudge arrives WHILE tick() is in flight!
+            relayRef.current?.nudge();
+          }
+          return 1;
+        },
+      },
+      pollIntervalMs: 10_000,
+      workerId: "nudge-test-worker",
+    });
+    relayRef.current = relay;
+    relay.start({ enableTimer: false });
+
+    await relay.tick();
+    // Wait briefly for the queued follow-up tick (far less than 10s fallback poll!)
+    await new Promise((r) => setTimeout(r, 150));
+    await relay.stop();
+
+    expect(b2Created).toBe(true);
+    expect(publishCount).toBe(2);
+    const remaining = await prisma.outboxEvent.count({
+      where: { matchId, status: { not: OutboxStatus.PUBLISHED } },
+    });
+    expect(remaining).toBe(0);
+    expect(b1.ball.seq).toBe(1);
+  });
 });

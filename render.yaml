@@ -8,8 +8,9 @@
 #
 # IMPORTANT:
 #   - Do NOT add Render Postgres, Render Key Value, or a Background Worker here.
-#   - Render Free Web Services do NOT support `preDeployCommand`, so migrations and
-#     the idempotent `demo` seed run in `startCommand` before the HTTP server binds.
+#   - Render Free Web Services do NOT support `preDeployCommand` (paid plans only).
+#     Moving `prisma migrate deploy` into `buildCommand` would mutate the DB even if
+#     a build fails/cancels, so we intentionally retain `db:deploy` in `startCommand`.
 #   - Free Web Services spin down after 15 min of inactivity (~30-60s cold wake-up).
 #   - Never commit secrets. All `sync: false` variables are entered in the Render dashboard.
 
@@ -47,16 +48,20 @@ services:
       # Exact Vercel production origin (e.g., https://krikbuzz-live.vercel.app), no trailing slash.
       - key: CORS_ORIGIN
         sync: false
-      # Simulator tuned to 3000ms (spec minimum) to preserve Upstash Free command quota
-      # and Neon Free CU-hours while awake.
+      # Simulator tuned to 3000ms (spec minimum) with 30s lock TTL (renews every ~15s)
+      # and 5-min idle pause so Neon scales to zero when nobody is watching.
       - key: DEMO_MATCH_ID
         value: demo
       - key: SIMULATOR_INTERVAL_MS
         value: "3000"
       - key: SIMULATOR_LOCK_TTL_MS
-        value: "10000"
+        value: "30000"
+      - key: SIMULATOR_IDLE_PAUSE_MS
+        value: "300000"
+      # Immediate `relay.nudge()` delivers live events promptly; 10s fallback poll
+      # avoids unnecessary SQL polling when idle.
       - key: OUTBOX_POLL_INTERVAL_MS
-        value: "500"
+        value: "10000"
       - key: OUTBOX_LEASE_SECONDS
         value: "30"
       - key: OUTBOX_MAX_ATTEMPTS
@@ -65,6 +70,10 @@ services:
         value: "500"
       - key: OUTBOX_RETENTION_DAYS
         value: "7"
+      # Prediction reconciliation runs synchronously per completed over; periodic sweep
+      # is purely crash-recovery safety (2 min interval).
+      - key: RECONCILE_INTERVAL_MS
+        value: "120000"
       # Optional AI provider (set LLM_* + MODERATION_PROVIDER=llm in Render dashboard).
       # Leave unconfigured to run core match centre with $0 AI cost (chat/ask return 503).
       - key: MODERATION_PROVIDER

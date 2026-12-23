@@ -23,6 +23,7 @@ describe("combined free-tier API + worker mode", () => {
     try {
       const workerStatus: HealthWorkerStatus = {
         running: true,
+        paused: false,
         isSimulatorLeader: true,
         commentaryEnabled: false,
         lastError: {
@@ -32,10 +33,23 @@ describe("combined free-tier API + worker mode", () => {
         },
         lastBallSeq: 12,
         startedAt: "2026-12-23T05:55:00.000Z",
+        metrics: {
+          ballsAppended: 12,
+          lockAcquires: 1,
+          lockRenewals: 2,
+          idlePauses: 0,
+          idleResumes: 0,
+          matchRecoveries: 0,
+          outboxPolls: 15,
+          outboxPublished: 12,
+          reconcileRuns: 1,
+        },
       };
 
+      const onMatchActivity = vi.fn();
       const app = createApp({
         ...ctx,
+        onMatchActivity,
         getWorkerStatus: () => workerStatus,
       });
 
@@ -51,6 +65,13 @@ describe("combined free-tier API + worker mode", () => {
         redis: "connected",
         worker: workerStatus,
       });
+
+      // Health checks must NEVER wake an idle-paused simulator.
+      expect(onMatchActivity).not.toHaveBeenCalled();
+
+      // Match API traffic triggers activity callback to resume simulation.
+      await request(app).get("/api/matches");
+      expect(onMatchActivity).toHaveBeenCalledTimes(1);
     } finally {
       await ctx.cleanup();
     }

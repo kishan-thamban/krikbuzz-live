@@ -22,6 +22,7 @@ function main(): void {
     : null;
 
   let workerRuntime: WorkerRuntime | null = null;
+  let wsHubRef: MatchWebSocketHub | null = null;
 
   const app = createApp({
     env,
@@ -30,9 +31,11 @@ function main(): void {
     llmClient,
     ...(env.embedWorker
       ? {
+          onMatchActivity: () => workerRuntime?.notifyActivity(),
           getWorkerStatus: () =>
             workerRuntime?.status() ?? {
               running: false,
+              paused: false,
               isSimulatorLeader: false,
               commentaryEnabled: false,
               lastError: null,
@@ -53,10 +56,12 @@ function main(): void {
     server,
     prisma,
     redisSub,
+    onClientActivity: () => workerRuntime?.notifyActivity(),
     onInvalidPayload: (channel, reason) => {
       console.warn(`[ws] ignored invalid payload on ${channel}: ${reason}`);
     },
   });
+  wsHubRef = wsHub;
 
   if (workerEnv) {
     try {
@@ -65,6 +70,7 @@ function main(): void {
         prisma,
         redis,
         llmClient,
+        hasActiveViewers: () => (wsHubRef?.getActiveClientCount() ?? 0) > 0,
       });
     } catch (err) {
       console.error(

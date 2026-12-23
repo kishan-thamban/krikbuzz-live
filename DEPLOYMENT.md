@@ -4,105 +4,106 @@ This setup deploys the entire Krikbuzz Live stack with **zero monthly cost**, no
 
 | Layer | Provider & Plan | Cost | Verified Key Limits |
 |---|---|---|---|
-| Frontend | **Vercel Hobby** | $0/mo | Personal/non-commercial use, 100 GB bandwidth/mo, public Production |
-| API + WS + Worker | **Render Free Web Service** | $0/mo | 512 MB RAM, sleeps after **15 min idle**, ~30–60s cold wake-up |
+| Frontend | **Vercel Hobby** | $0/mo | Personal/non-commercial use only, 100 GB bandwidth/mo, public Production |
+| API + WS + Worker | **Render Free Web Service** | $0/mo | 750 workspace hrs/mo, 512 MB RAM, sleeps after **15 min idle**, ~30–60s cold wake-up |
 | PostgreSQL | **Neon Free** | $0/mo | 1 GB storage, 100 CU-hours/mo, scales to zero after 5 min idle, **no 30-day expiry** |
 | Redis | **Upstash Redis Free** | $0/mo | 250 MB storage, **500,000 commands/mo**, TLS (`rediss://`), supports Lua & pub/sub |
-| AI (optional) | Unconfigured or free tier | $0/mo | Fail-closed (`503`) if omitted; see Section 5 for free providers |
+| AI (optional) | Unconfigured or free tier | $0/mo | Fail-closed (`503`) if omitted; see Section 5 |
 
-> **Important honesty & availability limits:** This free-tier stack is **not always-on**. When Render Free sleeps after 15 minutes with no inbound traffic, the embedded simulator pauses and WebSocket connections drop. The first visitor triggers a ~30–60s wake-up (plus ~0.5s Neon resume); once awake, the simulator resumes from PostgreSQL, the outbox relay publishes missed events, and clients reconnect from their last received ball `seq`. Do **not** add artificial pingers or uptime-monitoring hacks to bypass Render sleep rules.
+---
+
+## Revised Monthly Quota Estimates (After Optimizations)
+
+Optimizations enabled in [`render.yaml`](./render.yaml):
+- `SIMULATOR_LOCK_TTL_MS=30000` (renews at ~`TTL/2` = **15s** instead of every 3s ball → **80% fewer lock `EVAL`s**, **1.2 cmds/ball** baseline).
+- `OUTBOX_POLL_INTERVAL_MS=10000` (10s fallback poll; immediate `relay.nudge()` keeps live latency sub-second while cutting idle SQL polling **20×**).
+- `RECONCILE_INTERVAL_MS=120000` (2-min crash-recovery sweep; normal settlement still happens synchronously on the 6th legal ball).
+- `ensureDemoMatchExists()` runs **once per leadership acquisition** (with automatic recovery on `MatchNotFoundError`).
+- `SIMULATOR_IDLE_PAUSE_MS=300000` (pauses simulation, releases lock, and skips background SQL polling after 5 min with no viewers or match API traffic, allowing Neon to scale to zero and dropping Upstash usage to **0 cmds/hr**).
+
+Baseline **active viewer** usage (30 days/mo, `COMMENTARY_ENABLED=false`, Neon @ **0.25 CU**, +~10% auth/chat/WS overhead):
+
+| Active Viewing Hours / Day (hrs/mo) | Upstash Redis Cmds/mo *(cap: 500k)* | Neon Compute CU-hrs/mo *(cap: 100 @ 0.25 CU)* | Neon Queries/mo | Neon `Ball` Growth/mo *(cap: 1 GB)* | Render Free Hrs/mo *(cap: 750)* |
+|---|---:|---:|---:|---:|---:|
+| **2 hrs/day** (60 hrs/mo) | **~95k** (19% — Safe) | **15 CU-hrs** (15% — Safe) | ~110k | ~72k rows (~40–60 MB) | 60 hrs (8%) |
+| **4 hrs/day** (120 hrs/mo) | **~190k** (38% — Safe) | **30 CU-hrs** (30% — Safe) | ~220k | ~144k rows (~80–120 MB) | 120 hrs (16%) |
+| **8 hrs/day** (240 hrs/mo) | **~380k** (76% — Safe) | **60 CU-hrs** (60% — Safe*) | ~440k | ~288k rows (~160–240 MB) | 240 hrs (32%) |
+| **12 hrs/day** (360 hrs/mo) | **~570k** (**114% — OVER**) | **90 CU-hrs** (**90% — Risky***) | ~660k | ~432k rows (~240–360 MB) | 360 hrs (48%) |
+
+*\*If Neon autoscales above 0.25 CU (e.g., 0.5 CU), CU-hour consumption doubles.*  
+*If zero viewers are connected, all background polling and Redis lock renewals pause after 5 minutes — dropping burn to **0 Redis cmds/hr** and letting Neon scale to zero.*
+
+### Known Operational Limits (Honest Expectations)
+- **Not always-on:** Render Free sleeps after 15 minutes with no inbound traffic (~30–60s cold wake-up). No pingers/keep-alive hacks are used.
+- **Cold-start migrations:** Render Free does **not** support `preDeployCommand` (paid plans only). Moving `prisma migrate deploy` into `buildCommand` would mutate production tables even when a build later fails or is canceled, so `render.yaml` intentionally keeps `pnpm --filter @krikbuzz/db db:deploy` in `startCommand` (adds ~5–12s and transient RAM spike on cold wake-up).
+- **One forgotten browser tab:** Keeping a tab open on `/matches/demo` holds an active WebSocket connection, keeping the simulator awake (consuming Neon + Upstash quotas).
+- **Unbounded `Ball` history:** `OutboxEvent` published rows auto-prune after 7 days, whereas `Ball` rows persist across demo cycles (~40–60 MB/mo at 2 hrs/day). Periodically archive old cycles if storage approaches 500 MB.
+- **Metrics observability:** `GET /api/health/details` exposes safe in-memory `worker.metrics` (`ballsAppended`, `lockAcquires`, `lockRenewals`, `idlePauses`, `idleResumes`, `matchRecoveries`, `outboxPolls`, `outboxPublished`, `reconcileRuns`) with zero secrets. `GET /api/health` remains strictly `200 {"status":"ok"}`.
 
 ---
 
 ## 1. Create Neon Free PostgreSQL ($0/mo)
 
 1. Sign up at [neon.tech](https://neon.tech) (no credit card required).
-2. Create a new project (e.g., `krikbuzz-live`, PostgreSQL 17, region nearest your Render region).
-3. Copy **both** connection strings from the Neon **Connect** dialog:
-   - **Pooled connection** (`-pooler` hostname, `?sslmode=require`) → save for **`DATABASE_URL`** (runtime Prisma client).
-   - **Direct connection** (no `-pooler`, port `5432`, `?sslmode=require`) → save for **`DIRECT_URL`** (`prisma migrate deploy` in `packages/db/prisma.config.ts`).
-
----
+2. Create a PostgreSQL 17 project (e.g., `krikbuzz-live`, region nearest your Render region).
+3. In **Settings → Compute**, ensure minimum compute size is **`0.25 CU`** (lowest CU-hr burn) and scale-to-zero after 5 minutes is enabled.
+4. Copy **both** connection strings from **Connect**:
+   - **Pooled** (`-pooler` hostname, `?sslmode=require`) → **`DATABASE_URL`**
+   - **Direct** (no `-pooler`, port `5432`, `?sslmode=require`) → **`DIRECT_URL`** (used by `prisma migrate deploy` in `packages/db/prisma.config.ts`)
 
 ## 2. Create Upstash Redis Free ($0/mo)
 
 1. Sign up at [upstash.com](https://upstash.com) (no credit card required).
 2. Create a **Redis** database on the **Free** plan in the region nearest your Render region.
-3. Copy the **TCP TLS URL** starting with `rediss://default:...` → save for **`REDIS_URL`**.
-   - **Compatibility verified against codebase:**
-     - `ioredis` connects with explicit `tls: {}` when `REDIS_URL` starts with `rediss://`.
-     - Subscriber connection uses `maxRetriesPerRequest: null` so brief TLS resets resubscribe cleanly.
-     - All Lua scripts (`leaderLock.ts` renew/release and `rateLimit.ts` atomic fixed-window) are **single-key `EVAL`**, fully compatible with Upstash.
-     - Outbox relay claims from **PostgreSQL**, not Redis (0 idle Redis commands).
-     - At `SIMULATOR_INTERVAL_MS=3000`, the active demo consumes ~2 Redis commands/ball (`EVAL` lock renew + `PUBLISH`) = **~2,400 commands/hour while awake** (~200+ hours/month inside Upstash's 500,000 command/month cap).
-
----
+3. Copy the **TCP TLS URL** (`rediss://default:...`) → **`REDIS_URL`**.
+   - `ioredis` connects with explicit `tls: {}` on `rediss://`; `redisSub` uses `maxRetriesPerRequest: null` for safe resubscription after brief TLS resets.
+   - All Lua scripts (`leaderLock.ts`, `rateLimit.ts`) are single-key `EVAL`, fully compatible with Upstash.
 
 ## 3. Deploy Combined API + WebSocket + Worker on Render Free ($0/mo)
 
-1. Sign in to [render.com](https://render.com) with GitHub (Free Hobby workspace — do **not** enter a card or select Starter).
-2. Click **New → Blueprint** and select `kishan-thamban/krikbuzz-live` (`main` branch). It reads [`render.yaml`](./render.yaml) and creates **one Free Web Service** (`krikbuzz-api`).
-   - Confirm the plan is **`Free`** (`$0/mo`) and no database, Key Value, or separate Background Worker is listed.
-3. In the Render dashboard for `krikbuzz-api`, fill in the `sync: false` environment variables:
-   - `DATABASE_URL` = Neon **pooled** URL (`-pooler`)
-   - `DIRECT_URL` = Neon **direct** URL (no `-pooler`)
-   - `REDIS_URL` = Upstash **TLS** URL (`rediss://...`)
-   - `CORS_ORIGIN` = temporary placeholder `http://localhost:5173` (update right after Step 4 with your exact Vercel URL)
-4. Trigger deploy. On startup, Render runs:
-   - `buildCommand`: installs dependencies, generates Prisma client, builds `@krikbuzz/shared`, `@krikbuzz/db`, `@krikbuzz/worker`, and `@krikbuzz/api`.
-   - `startCommand`: runs `prisma migrate deploy` (using `DIRECT_URL`), idempotent `seed.js` (ensuring `demo` exists without resetting state), and starts `apps/api/dist/index.js` on `0.0.0.0:$PORT` with `EMBED_WORKER=true`.
-5. Note your Render public URL: `https://<your-service>.onrender.com`.
-   - Verify `https://<your-service>.onrender.com/api/health` returns `{"status":"ok"}`.
-   - Verify `https://<your-service>.onrender.com/api/health/details` returns `database: "connected"`, `redis: "connected"`, and `worker.running: true`.
-
----
+1. Sign in to [render.com](https://render.com) with GitHub (Free Hobby workspace, no card).
+2. Click **New → Blueprint** → select `kishan-thamban/krikbuzz-live` (`main`). Verify **only 1 service** (`krikbuzz-api`, plan **`Free`**) is created.
+3. Fill in the `sync: false` env vars in the Render dashboard:
+   - `DATABASE_URL` = Neon pooled URL
+   - `DIRECT_URL` = Neon direct URL
+   - `REDIS_URL` = Upstash `rediss://...` TLS URL
+   - `CORS_ORIGIN` = temporary `http://localhost:5173` (update right after Step 4)
+4. Deploy and note `https://<your-service>.onrender.com`.
+   - `GET /api/health` → `200 {"status":"ok"}`
+   - `GET /api/health/details` → `database: "connected"`, `redis: "connected"`, `worker.running: true`, plus `worker.metrics`.
 
 ## 4. Deploy Public Frontend on Vercel Hobby ($0/mo)
 
-1. Sign in to [vercel.com](https://vercel.com) with GitHub (select **Hobby** personal plan — `$0/mo`).
-2. Click **Add New → Project** and import `kishan-thamban/krikbuzz-live`.
-3. Configure:
-   - **Production Branch:** `main`
+1. Sign in to [vercel.com](https://vercel.com) with GitHub (**Hobby** personal plan, `$0/mo`).
+2. **Add New → Project** → import `kishan-thamban/krikbuzz-live` (`main`):
    - **Root Directory:** `apps/web`
    - **Framework Preset:** `Vite`
    - **Install Command:** `pnpm install --frozen-lockfile`
    - **Build Command:** `pnpm --filter @krikbuzz/shared build && pnpm --filter web build`
    - **Output Directory:** `dist`
-4. Add **public** environment variables (never put secrets in `VITE_*`):
+3. Add **public** env vars (never put secrets in `VITE_*`):
    - `VITE_API_BASE_URL` = `https://<your-service>.onrender.com`
    - `VITE_WS_BASE_URL` = `wss://<your-service>.onrender.com`
-5. Deploy, then verify **Project Settings → Deployment Protection** is set to **Standard Protection** (Production is **public** with no Vercel login required; only preview URLs require login).
-6. Go back to **Render → `krikbuzz-api` → Environment** and set **`CORS_ORIGIN`** to your exact Vercel URL (e.g. `https://krikbuzz-live.vercel.app`, no trailing slash). Render will redeploy automatically.
+4. Verify **Settings → Deployment Protection → Standard Protection** so Production is **public** with no Vercel login gate.
+5. Update **`CORS_ORIGIN`** on Render `krikbuzz-api` to your exact Vercel URL (`https://...vercel.app`, no trailing slash).
 
----
+## 5. Optional $0 AI Providers (Core Match Centre Needs None)
 
-## 5. Optional $0 AI Providers (Leave Unconfigured for Pure Match Centre)
+Without LLM credentials, chat moderation safely fails closed (`503`) and Ask the Match returns `503`. Free-tier OpenAI-compatible options (verify current quotas before enabling):
+- **Groq** (`https://api.groq.com/openai/v1`): ~30 RPM / ~1,000 RPD on open models.
+- **Google AI Studio / Gemini** (OpenAI-compatible): Flash / Flash-Lite free tier (inputs may be used for model improvement; avoid PII).
+- **OpenRouter** (`https://openrouter.ai/api/v1`): `:free` models default to ~20 RPM / ~50 RPD without credits (keep `COMMENTARY_ENABLED=false` on tight daily caps).
 
-The core scoreboard, WebSocket feed, predictions, leaderboard, and auth work with zero AI keys. Without keys, chat moderation safely fails closed (`503`) and Ask the Match returns `503`.
-
-If you want to enable AI at $0/month (no card required on standard free tiers; verify current quotas in each console):
-- **Groq** (`https://api.groq.com/openai/v1`): OpenAI-compatible; free tier offers ~30 RPM / ~1,000 RPD on open models (tight TPM caps).
-- **Google AI Studio / Gemini** (OpenAI-compatible endpoint): Free tier on Flash / Flash-Lite models; note free-tier inputs may be used for model improvement (do not send PII).
-- **OpenRouter** (`https://openrouter.ai/api/v1`): `:free` models default to ~20 RPM / ~50 RPD without a credit deposit.
-
-To enable in Render dashboard (never commit keys):
-1. Set `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` on `krikbuzz-api`.
-2. Set `MODERATION_PROVIDER=llm` (enables chat moderation + Ask the Match).
-3. Optionally set `COMMENTARY_ENABLED=true` (recommended only with enough RPD quota, since at `SIMULATOR_INTERVAL_MS=3000` an awake simulator generates up to 20 balls/min; keep `false` on tight 50 RPD quotas).
-
----
+To enable: set `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, and `MODERATION_PROVIDER=llm` in Render dashboard secrets.
 
 ## 6. Zero-Cost & Post-Deploy Checklist
 
-- [ ] No credit card attached on Render, Neon, Upstash, or Vercel (no accidental upgrades).
+- [ ] No credit card attached on Render, Neon, Upstash, or Vercel.
 - [ ] Only **1** Render service exists: `krikbuzz-api` on plan **`Free`**.
-- [ ] Incognito browser opens `https://<your-app>.vercel.app` directly (no Vercel login gate).
+- [ ] Neon min compute set to **`0.25 CU`**.
+- [ ] Incognito browser opens `https://<your-app>.vercel.app` directly (no Vercel login).
 - [ ] Direct refresh on `/matches/demo` loads cleanly (`vercel.json` SPA rewrite).
-- [ ] `GET /api/health` → `200 {"status":"ok"}`.
-- [ ] `GET /api/health/details` → `200` with `database: "connected"`, `redis: "connected"`, `worker.running: true`.
-- [ ] Live score advances automatically over `wss://` without page refresh.
-- [ ] Signup, login, prediction submit/lock/settlement/leaderboard work.
-- [ ] Chat returns `503` fail-closed (or `201`/`422` if free LLM configured) and `GET /api/matches/demo/chat` persists approved history across refresh.
-- [ ] Ask the Match returns `503` (or grounded answer if free LLM configured).
-- [ ] After Render sleeps (15 min idle), opening `/matches/demo` wakes the service, resumes simulation from Neon PostgreSQL, and catches up missed deliveries in order.
-- [ ] Clean up any smoke-test user account after testing.
+- [ ] Live score advances over `wss://` without refresh; chat history survives refresh.
+- [ ] After 5 min with no viewers, `worker.paused` flips to `true` and Neon can scale to zero.
+- [ ] Opening `/matches/demo` resumes simulation cleanly from PostgreSQL without losing `seq`.
+- [ ] Smoke-test user cleaned up after testing.

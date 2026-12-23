@@ -4,11 +4,23 @@ import type { Redis } from "ioredis";
 
 export interface HealthWorkerStatus {
   running: boolean;
+  paused?: boolean;
   isSimulatorLeader: boolean;
   commentaryEnabled: boolean;
   lastError: { component: string; message: string; at: string } | null;
   lastBallSeq: number | null;
   startedAt: string;
+  metrics?: {
+    ballsAppended: number;
+    lockAcquires: number;
+    lockRenewals: number;
+    idlePauses: number;
+    idleResumes: number;
+    matchRecoveries: number;
+    outboxPolls: number;
+    outboxPublished: number;
+    reconcileRuns: number;
+  };
 }
 
 export function createHealthRouter(deps: {
