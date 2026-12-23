@@ -47,6 +47,7 @@ export {
 } from "./matchContext.js";
 export {
   createApprovedChatMessage,
+  listApprovedChatMessages,
   markOutboxPublishedIfPending,
   type ChatMessageView,
   type CreateApprovedChatResult,

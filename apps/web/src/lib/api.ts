@@ -198,6 +198,16 @@ export const api = {
     );
   },
 
+  getChatHistory(
+    matchId: string,
+    limit = 50,
+  ): Promise<{ messages: ChatMessageRecord[] }> {
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    return apiRequest<{ messages: ChatMessageRecord[] }>(
+      `/api/matches/${encodeURIComponent(matchId)}/chat?limit=${safeLimit}`,
+    );
+  },
+
   sendChatMessage(
     matchId: string,
     text: string,

@@ -106,3 +106,43 @@ export async function markOutboxPublishedIfPending(
   `;
   return updated === 1;
 }
+
+/**
+ * Returns the most recent APPROVED chat messages for a match in stable
+ * chronological order (oldest -> newest). Never returns unapproved or rejected
+ * messages or sensitive user fields.
+ */
+export async function listApprovedChatMessages(
+  prisma: PrismaClient,
+  matchId: string,
+  limit = 50,
+): Promise<ChatMessageView[]> {
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+  const rows = await prisma.chatMessage.findMany({
+    where: {
+      matchId,
+      moderation: ModerationStatus.APPROVED,
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: safeLimit,
+    select: {
+      id: true,
+      matchId: true,
+      userId: true,
+      text: true,
+      createdAt: true,
+      user: {
+        select: { name: true },
+      },
+    },
+  });
+
+  return rows.reverse().map((row) => ({
+    id: row.id,
+    matchId: row.matchId,
+    userId: row.userId,
+    userName: row.user.name,
+    text: row.text,
+    createdAt: row.createdAt.toISOString(),
+  }));
+}

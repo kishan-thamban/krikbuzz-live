@@ -1,10 +1,12 @@
 import { Router, type Router as ExpressRouter } from "express";
 import {
   createApprovedChatMessage,
+  listApprovedChatMessages,
   markOutboxPublishedIfPending,
   type PrismaClient,
 } from "@krikbuzz/db";
 import {
+  chatHistoryQuerySchema,
   chatRequestSchema,
   getMatchEventsChannel,
   matchIdParamSchema,
@@ -43,6 +45,37 @@ export function createChatRouter(deps: {
   const { requireAuth, requireRole } = createAuthMiddleware({
     jwt: deps.jwt,
     prisma: deps.prisma,
+  });
+
+  router.get("/api/matches/:id/chat", async (req, res, next) => {
+    try {
+      const matchId = parseMatchId(req.params["id"]);
+      const queryParsed = chatHistoryQuerySchema.safeParse(req.query);
+      if (!queryParsed.success) {
+        next(
+          new AppError(400, "Invalid chat history query parameters", "VALIDATION_ERROR"),
+        );
+        return;
+      }
+
+      const match = await deps.prisma.match.findUnique({
+        where: { id: matchId },
+        select: { id: true },
+      });
+      if (!match) {
+        next(new AppError(404, "Match not found", "MATCH_NOT_FOUND"));
+        return;
+      }
+
+      const messages = await listApprovedChatMessages(
+        deps.prisma,
+        matchId,
+        queryParsed.data.limit,
+      );
+      res.status(200).json({ messages });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post(

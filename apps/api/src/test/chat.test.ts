@@ -7,6 +7,7 @@ import {
   createPrismaClient,
   markOutboxPublished,
   MatchStatus,
+  ModerationStatus,
   OutboxStatus,
   UserRole,
 } from "@krikbuzz/db";
@@ -525,5 +526,49 @@ describe("moderated realtime fan chat", () => {
     demoClient.ws.close();
     otherClient.ws.close();
     reconnected.ws.close();
+  });
+
+  it("returns bounded chronological APPROVED chat history with match isolation", async () => {
+    const app = createApp({ ...ctx, moderationProvider: allowModeration });
+
+    // 404 for unknown match
+    expect((await request(app).get("/api/matches/missing/chat")).status).toBe(404);
+    // 400 for invalid limit
+    expect((await request(app).get("/api/matches/demo/chat?limit=0")).status).toBe(400);
+    expect((await request(app).get("/api/matches/demo/chat?limit=101")).status).toBe(400);
+
+    // Insert 3 approved messages on demo, 1 blocked on demo, and 1 approved on other
+    const t0 = new Date("2026-12-23T05:00:00.000Z");
+    await ctx.prisma.chatMessage.createMany({
+      data: [
+        { matchId: "demo", userId: fanId, text: "Msg 1", moderation: ModerationStatus.APPROVED, createdAt: new Date(t0.getTime() + 1000) },
+        { matchId: "demo", userId: fanId, text: "Blocked msg", moderation: ModerationStatus.BLOCKED, moderationReason: "Abusive", createdAt: new Date(t0.getTime() + 2000) },
+        { matchId: "demo", userId: fanId, text: "Msg 2", moderation: ModerationStatus.APPROVED, createdAt: new Date(t0.getTime() + 3000) },
+        { matchId: "demo", userId: fanId, text: "Msg 3", moderation: ModerationStatus.APPROVED, createdAt: new Date(t0.getTime() + 5000) },
+        { matchId: "other", userId: fanId, text: "Other match msg", moderation: ModerationStatus.APPROVED, createdAt: new Date(t0.getTime() + 6000) },
+      ],
+    });
+
+    const fullRes = await request(app).get("/api/matches/demo/chat");
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.body.messages.map((m: { text: string }) => m.text)).toEqual([
+      "Msg 1",
+      "Msg 2",
+      "Msg 3",
+    ]);
+    expect(fullRes.body.messages[0]).toMatchObject({
+      matchId: "demo",
+      userId: fanId,
+      userName: "Rohan",
+      text: "Msg 1",
+    });
+
+    // Limit returns the most recent N messages in chronological ascending order
+    const limitedRes = await request(app).get("/api/matches/demo/chat?limit=2");
+    expect(limitedRes.status).toBe(200);
+    expect(limitedRes.body.messages.map((m: { text: string }) => m.text)).toEqual([
+      "Msg 2",
+      "Msg 3",
+    ]);
   });
 });

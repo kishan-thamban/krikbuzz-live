@@ -60,6 +60,10 @@ export const chatRequestSchema = z.object({
   text: z.string().trim().min(1).max(500),
 });
 
+export const chatHistoryQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
 export const askRequestSchema = z.object({
   question: z.string().trim().min(1).max(500),
 });

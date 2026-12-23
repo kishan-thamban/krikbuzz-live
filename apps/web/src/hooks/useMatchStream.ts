@@ -24,11 +24,16 @@ export function useMatchStream(matchId: string | undefined) {
   const socketRef = useRef<MatchSocketClient | null>(null);
 
   const fetchSnapshot = useCallback(async (id: string) => {
-    const [matchRes, ballsRes] = await Promise.all([
+    const [matchRes, ballsRes, chatRes] = await Promise.all([
       api.getMatch(id),
       api.getBalls(id, 0),
+      api.getChatHistory(id, 50).catch(() => ({ messages: [] as ChatMessageRecord[] })),
     ]);
-    return { match: matchRes.match, balls: ballsRes.balls };
+    return {
+      match: matchRes.match,
+      balls: ballsRes.balls,
+      chatMessages: chatRes.messages,
+    };
   }, []);
 
   const loadSnapshot = useCallback(
@@ -39,7 +44,10 @@ export function useMatchStream(matchId: string | undefined) {
         const data = await fetchSnapshot(id);
         setMatchMeta(data.match);
         setStream((prev) => {
-          const merged = mergeBallsSnapshot(prev, data.balls);
+          let merged = mergeBallsSnapshot(prev, data.balls);
+          for (const msg of data.chatMessages) {
+            merged = applyChatEvent(merged, msg);
+          }
           lastSeqRef.current = merged.lastBallSeq;
           return merged;
         });
@@ -66,10 +74,13 @@ export function useMatchStream(matchId: string | undefined) {
         if (cancelled) return;
         setError(null);
         setMatchMeta(data.match);
-        const initialStream = mergeBallsSnapshot(
+        let initialStream = mergeBallsSnapshot(
           createEmptyMatchStreamState(),
           data.balls,
         );
+        for (const msg of data.chatMessages) {
+          initialStream = applyChatEvent(initialStream, msg);
+        }
         lastSeqRef.current = initialStream.lastBallSeq;
         setStream(initialStream);
       } catch (err) {

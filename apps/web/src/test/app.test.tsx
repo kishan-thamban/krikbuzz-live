@@ -369,10 +369,22 @@ describe("AskMatchPanel", () => {
 });
 
 describe("MatchPage via App", () => {
-  it("loads live scoreboard, ball feed with commentary, and handles route transition cleanly", async () => {
+  it("loads live scoreboard, ball feed with commentary, and persisted chat history", async () => {
     window.history.pushState({}, "", "/matches/demo");
     vi.spyOn(api, "getMatch").mockResolvedValue({ match: sampleMatch });
     vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+    vi.spyOn(api, "getChatHistory").mockResolvedValue({
+      messages: [
+        {
+          id: "c-hist-1",
+          matchId: "demo",
+          userId: "u1",
+          userName: "Priya",
+          text: "Persisted chat survives refresh!",
+          createdAt: "2026-12-23T05:00:01.000Z",
+        },
+      ],
+    });
     vi.spyOn(api, "getLeaderboard").mockResolvedValue({
       matchId: "demo",
       cycle: null,
@@ -383,6 +395,7 @@ describe("MatchPage via App", () => {
 
     expect(await screen.findByText("10/0")).toBeInTheDocument();
     expect(screen.getByText(/Launched straight over long-on for six!/i)).toBeInTheDocument();
+    expect(screen.getByText(/Persisted chat survives refresh!/i)).toBeInTheDocument();
     expect(screen.getByRole("status")).toBeInTheDocument();
   });
 });

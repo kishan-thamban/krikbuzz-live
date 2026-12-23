@@ -17,9 +17,9 @@ function main(): void {
     : null;
   const app = createApp({ env, prisma, redis, llmClient });
 
-  const server = app.listen(env.port, () => {
+  const server = app.listen(env.port, "0.0.0.0", () => {
     console.log(
-      `Krikbuzz Live API running at http://localhost:${env.port} (moderation=${env.moderationProvider}, llm=${llmClient ? llmClient.model : "unconfigured"})`,
+      `Krikbuzz Live API listening on 0.0.0.0:${env.port} (env=${env.nodeEnv}, moderation=${env.moderationProvider}, llm=${llmClient ? llmClient.model : "unconfigured"})`,
     );
   });
 
