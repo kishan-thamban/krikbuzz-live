@@ -1,25 +1,51 @@
 ﻿import { createOpenAiCompatibleLlmClient, type LlmClient } from "@krikbuzz/shared";
+import { startWorkerRuntime, type WorkerRuntime } from "@krikbuzz/worker";
+import { loadWorkerEnv } from "@krikbuzz/worker/env";
 import { loadEnv } from "./lib/env.js";
+import { createServiceLifecycle } from "./lib/lifecycle.js";
 import { createPrismaClient } from "./lib/prisma.js";
 import { createRedisClient } from "./lib/redis.js";
 import { createApp } from "./app.js";
 import { MatchWebSocketHub } from "./ws/hub.js";
 
 function main(): void {
-  // Validate environment BEFORE initializing database or Redis clients.
+  // Validate API (and optional embedded worker) env BEFORE initializing clients.
   const env = loadEnv();
+  const workerEnv = env.embedWorker ? loadWorkerEnv() : null;
+
   const prisma = createPrismaClient(env.databaseUrl);
   const redis = createRedisClient(env.redisUrl);
   // Dedicated Redis subscriber connection (separate from command client).
-  const redisSub = createRedisClient(env.redisUrl);
+  const redisSub = createRedisClient(env.redisUrl, { subscriber: true });
   const llmClient: LlmClient | null = env.llm
     ? createOpenAiCompatibleLlmClient(env.llm)
     : null;
-  const app = createApp({ env, prisma, redis, llmClient });
+
+  let workerRuntime: WorkerRuntime | null = null;
+
+  const app = createApp({
+    env,
+    prisma,
+    redis,
+    llmClient,
+    ...(env.embedWorker
+      ? {
+          getWorkerStatus: () =>
+            workerRuntime?.status() ?? {
+              running: false,
+              isSimulatorLeader: false,
+              commentaryEnabled: false,
+              lastError: null,
+              lastBallSeq: null,
+              startedAt: new Date(0).toISOString(),
+            },
+        }
+      : {}),
+  });
 
   const server = app.listen(env.port, "0.0.0.0", () => {
     console.log(
-      `Krikbuzz Live API listening on 0.0.0.0:${env.port} (env=${env.nodeEnv}, moderation=${env.moderationProvider}, llm=${llmClient ? llmClient.model : "unconfigured"})`,
+      `Krikbuzz Live API listening on 0.0.0.0:${env.port} (env=${env.nodeEnv}, embedWorker=${env.embedWorker}, moderation=${env.moderationProvider}, llm=${llmClient ? llmClient.model : "unconfigured"})`,
     );
   });
 
@@ -32,50 +58,75 @@ function main(): void {
     },
   });
 
-  let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`Received ${signal}, shutting down gracefully...`);
-
+  if (workerEnv) {
     try {
-      await wsHub.close();
+      workerRuntime = startWorkerRuntime({
+        env: workerEnv,
+        prisma,
+        redis,
+        llmClient,
+      });
     } catch (err) {
-      console.error("Error closing WebSocket hub:", err);
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "embedded_worker_start_failed",
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      process.exitCode = 1;
     }
+  }
 
-    try {
-      await llmClient?.close?.();
-    } catch (err) {
-      console.error("Error closing LLM client:", err);
-    }
-
-    server.close(async () => {
-      try {
+  const lifecycle = createServiceLifecycle([
+    {
+      name: "worker",
+      run: async () => {
+        if (workerRuntime) {
+          await workerRuntime.stop();
+        }
+      },
+    },
+    { name: "wsHub", run: () => wsHub.close() },
+    {
+      name: "httpServer",
+      run: () =>
+        new Promise<void>((resolve, reject) => {
+          server.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        }),
+    },
+    {
+      name: "llmClient",
+      run: async () => {
+        await llmClient?.close?.();
+      },
+    },
+    {
+      name: "redisSub",
+      run: async () => {
         await redisSub.quit();
-      } catch (err) {
-        console.error("Error closing Redis subscriber:", err);
-      }
-      try {
+      },
+    },
+    {
+      name: "redis",
+      run: async () => {
         await redis.quit();
-      } catch (err) {
-        console.error("Error closing Redis:", err);
-      }
-      try {
-        await prisma.$disconnect();
-      } catch (err) {
-        console.error("Error disconnecting Prisma:", err);
-      }
-      process.exit(0);
+      },
+    },
+    { name: "prisma", run: () => prisma.$disconnect() },
+  ]);
+
+  const handleSignal = (signal: string): void => {
+    void lifecycle.shutdown(signal).finally(() => {
+      process.exit(process.exitCode ?? 0);
     });
   };
 
-  process.on("SIGINT", () => {
-    void shutdown("SIGINT");
-  });
-  process.on("SIGTERM", () => {
-    void shutdown("SIGTERM");
-  });
+  process.on("SIGINT", () => handleSignal("SIGINT"));
+  process.on("SIGTERM", () => handleSignal("SIGTERM"));
 }
 
 main();

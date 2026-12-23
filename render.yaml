@@ -1,64 +1,84 @@
-# Krikbuzz Live — Render Blueprint
-# Provisions: PostgreSQL, Key Value (Redis-compatible), API + WebSocket Web Service, and Background Worker.
+# Krikbuzz Live — $0/month Free-Tier Render Blueprint
+#
+# Architecture (strictly zero paid resources):
+#   - Frontend:  Vercel Hobby ($0/mo) — public production deployment
+#   - Backend:   Render Free Web Service ($0/mo) — API + WebSocket + embedded worker
+#   - Database:  Neon Free PostgreSQL ($0/mo) — no 30-day expiry
+#   - Redis:     Upstash Redis Free ($0/mo) — TLS (`rediss://`), 500k commands/mo
+#
 # IMPORTANT:
-#   - Do NOT commit secrets. Variables marked `sync: false` must be configured in the Render dashboard.
-#   - Render Free tier is NOT suitable for an always-live demo simulator (no free Background Workers,
-#     15-minute Web Service spin-down, 30-day PostgreSQL expiry). Starter tiers below are ~$30/mo total:
-#       API starter ($7) + Worker starter ($7) + Postgres basic-256mb ($6 + $0.30/GB) + Key Value starter ($10).
-
-databases:
-  - name: krikbuzz-postgres
-    plan: basic-256mb
-    postgresMajorVersion: "17"
-    databaseName: krikbuzz
-    user: krikbuzz
-    ipAllowList: [] # Private internal network only
+#   - Do NOT add Render Postgres, Render Key Value, or a Background Worker here.
+#   - Render Free Web Services do NOT support `preDeployCommand`, so migrations and
+#     the idempotent `demo` seed run in `startCommand` before the HTTP server binds.
+#   - Free Web Services spin down after 15 min of inactivity (~30-60s cold wake-up).
+#   - Never commit secrets. All `sync: false` variables are entered in the Render dashboard.
 
 services:
-  - type: keyvalue
-    name: krikbuzz-redis
-    plan: starter
-    ipAllowList: [] # Private internal network only
-    maxmemoryPolicy: noeviction
-
   - type: web
     name: krikbuzz-api
     runtime: node
-    plan: starter
+    plan: free
     branch: main
     healthCheckPath: /api/health
-    buildCommand: pnpm install --frozen-lockfile && pnpm --filter @krikbuzz/shared build && pnpm --filter @krikbuzz/db db:generate && pnpm --filter @krikbuzz/db build && pnpm --filter @krikbuzz/api build
-    preDeployCommand: pnpm --filter @krikbuzz/db db:deploy && pnpm --filter @krikbuzz/api seed
-    startCommand: pnpm --filter @krikbuzz/api start
+    buildCommand: pnpm install --frozen-lockfile && pnpm --filter @krikbuzz/shared build && pnpm --filter @krikbuzz/db db:generate && pnpm --filter @krikbuzz/db build && pnpm --filter @krikbuzz/worker build && pnpm --filter @krikbuzz/api build
+    startCommand: pnpm --filter @krikbuzz/db db:deploy && node apps/api/dist/scripts/seed.js && node apps/api/dist/index.js
     envVars:
       - key: NODE_ENV
         value: production
-      - key: PORT
-        value: "10000"
       - key: TRUST_PROXY
         value: "1"
+      # Run API, WebSocket hub, simulator, outbox relay, and settlement in ONE process
+      # so no paid Render Background Worker is required.
+      - key: EMBED_WORKER
+        value: "true"
+      # Neon pooled URL (contains `-pooler`, ?sslmode=require) — used at runtime by Prisma.
       - key: DATABASE_URL
-        fromDatabase:
-          name: krikbuzz-postgres
-          property: connectionString
+        sync: false
+      # Neon direct URL (unpooled, port 5432, ?sslmode=require) — used by `prisma migrate deploy`.
+      - key: DIRECT_URL
+        sync: false
+      # Upstash Redis TLS URL (`rediss://default:...@...upstash.io:6379`).
       - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: krikbuzz-redis
-          property: connectionString
+        sync: false
       - key: JWT_SECRET
         generateValue: true
       - key: JWT_EXPIRES_IN
         value: 24h
-      # Set explicitly in Render dashboard to your Vercel production origin(s), comma-separated.
+      # Exact Vercel production origin (e.g., https://krikbuzz-live.vercel.app), no trailing slash.
       - key: CORS_ORIGIN
         sync: false
-      # Optional AI provider (set all three together + MODERATION_PROVIDER=llm in Render dashboard).
-      # Leave MODERATION_PROVIDER=unconfigured if no credentials are supplied (fails closed with HTTP 503).
+      # Simulator tuned to 3000ms (spec minimum) to preserve Upstash Free command quota
+      # and Neon Free CU-hours while awake.
+      - key: DEMO_MATCH_ID
+        value: demo
+      - key: SIMULATOR_INTERVAL_MS
+        value: "3000"
+      - key: SIMULATOR_LOCK_TTL_MS
+        value: "10000"
+      - key: OUTBOX_POLL_INTERVAL_MS
+        value: "500"
+      - key: OUTBOX_LEASE_SECONDS
+        value: "30"
+      - key: OUTBOX_MAX_ATTEMPTS
+        value: "5"
+      - key: OUTBOX_BACKOFF_BASE_MS
+        value: "500"
+      - key: OUTBOX_RETENTION_DAYS
+        value: "7"
+      # Optional AI provider (set LLM_* + MODERATION_PROVIDER=llm in Render dashboard).
+      # Leave unconfigured to run core match centre with $0 AI cost (chat/ask return 503).
       - key: MODERATION_PROVIDER
         value: unconfigured
       - key: MODERATION_TIMEOUT_MS
         value: "3000"
+      - key: COMMENTARY_ENABLED
+        value: "false"
+      - key: COMMENTARY_POLL_INTERVAL_MS
+        value: "3000"
+      - key: COMMENTARY_BATCH_SIZE
+        value: "3"
+      - key: COMMENTARY_RETRY_BASE_MS
+        value: "5000"
       - key: LLM_BASE_URL
         sync: false
       - key: LLM_API_KEY
@@ -71,56 +91,3 @@ services:
         value: "10"
       - key: ASK_RATE_WINDOW_SEC
         value: "60"
-
-  - type: worker
-    name: krikbuzz-worker
-    runtime: node
-    plan: starter
-    branch: main
-    buildCommand: pnpm install --frozen-lockfile && pnpm --filter @krikbuzz/shared build && pnpm --filter @krikbuzz/db db:generate && pnpm --filter @krikbuzz/db build && pnpm --filter @krikbuzz/worker build
-    startCommand: pnpm --filter @krikbuzz/worker start
-    envVars:
-      - key: NODE_ENV
-        value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: krikbuzz-postgres
-          property: connectionString
-      - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: krikbuzz-redis
-          property: connectionString
-      - key: DEMO_MATCH_ID
-        value: demo
-      - key: SIMULATOR_INTERVAL_MS
-        value: "2500"
-      - key: SIMULATOR_LOCK_TTL_MS
-        value: "10000"
-      - key: OUTBOX_POLL_INTERVAL_MS
-        value: "250"
-      - key: OUTBOX_LEASE_SECONDS
-        value: "30"
-      - key: OUTBOX_MAX_ATTEMPTS
-        value: "5"
-      - key: OUTBOX_BACKOFF_BASE_MS
-        value: "500"
-      - key: OUTBOX_RETENTION_DAYS
-        value: "7"
-      # Enable only when LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL are set in Render dashboard.
-      - key: COMMENTARY_ENABLED
-        value: "false"
-      - key: COMMENTARY_POLL_INTERVAL_MS
-        value: "1000"
-      - key: COMMENTARY_BATCH_SIZE
-        value: "5"
-      - key: COMMENTARY_RETRY_BASE_MS
-        value: "2000"
-      - key: LLM_BASE_URL
-        sync: false
-      - key: LLM_API_KEY
-        sync: false
-      - key: LLM_MODEL
-        sync: false
-      - key: LLM_TIMEOUT_MS
-        value: "5000"

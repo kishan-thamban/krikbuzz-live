@@ -20,6 +20,9 @@ importers:
       '@krikbuzz/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      '@krikbuzz/worker':
+        specifier: workspace:*
+        version: link:../worker
       argon2:
         specifier: ^0.45.3
         version: 0.45.3

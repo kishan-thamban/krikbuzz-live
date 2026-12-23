@@ -12,7 +12,7 @@ import { createAdminRouter } from "./routes/admin.js";
 import { createAskRouter } from "./routes/ask.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createChatRouter } from "./routes/chat.js";
-import { createHealthRouter } from "./routes/health.js";
+import { createHealthRouter, type HealthWorkerStatus } from "./routes/health.js";
 import { createMatchesRouter } from "./routes/matches.js";
 import { createPredictionsRouter } from "./routes/predictions.js";
 import { AskMatchService } from "./services/ask.js";
@@ -28,6 +28,7 @@ export interface AppDependencies {
   llmClient?: LlmClient | null;
   moderationProvider?: ModerationProvider;
   askService?: AskMatchService;
+  getWorkerStatus?: () => HealthWorkerStatus;
 }
 
 export function createApp(deps: AppDependencies): Express {
@@ -59,7 +60,13 @@ export function createApp(deps: AppDependencies): Express {
 
   app.use(express.json({ limit: "64kb" }));
 
-  app.use(createHealthRouter({ prisma: deps.prisma, redis: deps.redis }));
+  app.use(
+    createHealthRouter({
+      prisma: deps.prisma,
+      redis: deps.redis,
+      getWorkerStatus: deps.getWorkerStatus,
+    }),
+  );
   app.use(
     createAuthRouter({
       prisma: deps.prisma,

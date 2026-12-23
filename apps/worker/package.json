@@ -17,6 +17,20 @@
   "packageManager": "pnpm@10.34.10",
   "private": true,
   "type": "module",
+  "main": "./dist/runtime.js",
+  "types": "./dist/runtime.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js",
+      "default": "./dist/runtime.js"
+    },
+    "./env": {
+      "types": "./dist/env.d.ts",
+      "import": "./dist/env.js",
+      "default": "./dist/env.js"
+    }
+  },
   "dependencies": {
     "@krikbuzz/db": "workspace:*",
     "@krikbuzz/shared": "workspace:*",
