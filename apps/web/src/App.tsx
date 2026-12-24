@@ -1,8 +1,9 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthModal } from "./components/AuthModal.tsx";
 import { Navbar } from "./components/Navbar.tsx";
+import { useAuthStore } from "./store/authStore.ts";
 
 const HomePage = lazy(() =>
   import("./pages/HomePage.tsx").then((m) => ({ default: m.HomePage })),
@@ -33,6 +34,14 @@ function RouteFallback() {
 }
 
 export function App() {
+  const hydrateSession = useAuthStore((s) => s.hydrateSession);
+
+  useEffect(() => {
+    if (useAuthStore.getState().authStatus === "hydrating") {
+      void hydrateSession();
+    }
+  }, [hydrateSession]);
+
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>

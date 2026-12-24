@@ -150,7 +150,7 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
         role: UserRole.FAN,
       },
     });
-    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan" });
+    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan", tokenVersion: 0 });
   });
 
   afterEach(async () => {

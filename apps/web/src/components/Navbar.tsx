@@ -48,7 +48,7 @@ function NavLinks({ pathname, mobile = false }: { pathname: string; mobile?: boo
 }
 
 export function Navbar() {
-  const { user, logout, openAuthModal } = useAuthStore();
+  const { user, authStatus, logout, openAuthModal } = useAuthStore();
   const location = useLocation();
 
   return (
@@ -68,7 +68,13 @@ export function Navbar() {
           </nav>
 
           <div className="flex shrink-0 items-center gap-2">
-            {user ? (
+            {authStatus === "hydrating" ? (
+              <div
+                aria-busy="true"
+                aria-label="Verifying session"
+                className="h-9 w-24 animate-pulse rounded-full border border-border-subtle bg-surface"
+              />
+            ) : user ? (
               <>
                 <div className="flex min-h-[36px] items-center gap-2 rounded-full border border-border-subtle bg-surface px-3 text-xs text-text-primary">
                   <User className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />

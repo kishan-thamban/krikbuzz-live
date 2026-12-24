@@ -128,6 +128,7 @@ describe("combined free-tier API + worker mode", () => {
       const adminToken = createJwtHelpers(ctx.env).signAccessToken({
         sub: admin.id,
         role: "admin",
+        tokenVersion: 0,
       });
 
       const app = createApp({ ...ctx, onMatchActivity });

@@ -8,6 +8,7 @@ declare global {
   namespace Express {
     interface Request {
       user?: AuthUser;
+      authTokenVersion?: number;
     }
   }
 }
@@ -18,6 +19,11 @@ export const PUBLIC_USER_SELECT = {
   name: true,
   role: true,
   createdAt: true,
+} as const;
+
+export const AUTH_USER_SELECT = {
+  ...PUBLIC_USER_SELECT,
+  tokenVersion: true,
 } as const;
 
 export function toAuthUser(user: {
@@ -65,10 +71,10 @@ export function createAuthMiddleware(deps: {
       return;
     }
 
-    // Load authoritative user record so deleted/demoted users lose access immediately.
+    // Load authoritative user record so deleted, demoted, or logged-out users lose access immediately.
     const user = await deps.prisma.user.findUnique({
       where: { id: claims.sub },
-      select: PUBLIC_USER_SELECT,
+      select: AUTH_USER_SELECT,
     });
 
     if (!user) {
@@ -76,7 +82,13 @@ export function createAuthMiddleware(deps: {
       return;
     }
 
+    if (claims.tokenVersion !== user.tokenVersion) {
+      next(new AppError(401, "Invalid or expired token", "UNAUTHORIZED"));
+      return;
+    }
+
     req.user = toAuthUser(user);
+    req.authTokenVersion = user.tokenVersion;
     next();
   }
 

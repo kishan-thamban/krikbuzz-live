@@ -80,11 +80,13 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
       role: "fan",
     });
     expect("passwordHash" in res.body.user).toBe(false);
+    expect("tokenVersion" in res.body.user).toBe(false);
 
     const stored = await ctx.prisma.user.findUnique({
       where: { email: "fan@example.com" },
     });
     expect(stored?.role).toBe(UserRole.FAN);
+    expect(stored?.tokenVersion).toBe(0);
     expect(stored?.passwordHash.startsWith("$argon2id$")).toBe(true);
     expect(stored?.passwordHash).not.toContain("SuperSecretPassword1!");
 
@@ -92,6 +94,7 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
     const claims = jwtHelpers.verifyAccessToken(res.body.token);
     expect(claims.sub).toBe(stored?.id);
     expect(claims.role).toBe("fan");
+    expect(claims.tokenVersion).toBe(0);
   });
 
   it("rejects duplicate normalized email with 409", async () => {
@@ -179,15 +182,15 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
       },
     });
 
-    const fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan" });
-    const adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin" });
+    const fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan", tokenVersion: 0 });
+    const adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin", tokenVersion: 0 });
 
     // No token -> 401
     expect((await request(protectedApp).get("/admin-only")).status).toBe(401);
 
     // Wrong issuer -> 401
     const wrongIssuerToken = jwt.sign(
-      { sub: admin.id, role: "admin" },
+      { sub: admin.id, role: "admin", tokenVersion: 0 },
       ctx.env.jwtSecret,
       { algorithm: "HS256", issuer: "other-app", audience: JWT_AUDIENCE, expiresIn: "1h" },
     );
@@ -201,7 +204,7 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
 
     // Expired token -> 401
     const expiredToken = jwt.sign(
-      { sub: admin.id, role: "admin" },
+      { sub: admin.id, role: "admin", tokenVersion: 0 },
       ctx.env.jwtSecret,
       { algorithm: "HS256", issuer: JWT_ISSUER, audience: JWT_AUDIENCE, expiresIn: -10 },
     );
@@ -210,6 +213,20 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
         await request(protectedApp)
           .get("/admin-only")
           .set("Authorization", `Bearer ${expiredToken}`)
+      ).status,
+    ).toBe(401);
+
+    // Token missing tokenVersion claim -> 401
+    const legacyNoVersionToken = jwt.sign(
+      { sub: admin.id, role: "admin" },
+      ctx.env.jwtSecret,
+      { algorithm: "HS256", issuer: JWT_ISSUER, audience: JWT_AUDIENCE, expiresIn: "1h" },
+    );
+    expect(
+      (
+        await request(protectedApp)
+          .get("/admin-only")
+          .set("Authorization", `Bearer ${legacyNoVersionToken}`)
       ).status,
     ).toBe(401);
 
@@ -374,7 +391,11 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
       create: { id: "demo", name: "Demo", teamA: "India", teamB: "Australia", oversLimit: 20, nextSeq: 1, cycle: 1 },
       update: {},
     });
-    const fanToken = createJwtHelpers(ctx.env).signAccessToken({ sub: fan.id, role: "fan" });
+    const fanToken = createJwtHelpers(ctx.env).signAccessToken({
+      sub: fan.id,
+      role: "fan",
+      tokenVersion: 0,
+    });
 
     const chatClosed = await request(closedApp)
       .post("/api/matches/demo/chat")
@@ -433,5 +454,173 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
     });
     expect(dbErrRes.status).toBe(500);
     expect(dbErrRes.body).toEqual({ error: "Internal server error" });
+  });
+
+  it("verifies sessions via GET /api/auth/me without exposing sensitive fields", async () => {
+    const app = createApp(ctx);
+
+    // Unauthenticated -> 401
+    expect((await request(app).get("/api/auth/me")).status).toBe(401);
+    expect(
+      (await request(app).get("/api/auth/me").set("Authorization", "Bearer bad.token.here")).status,
+    ).toBe(401);
+
+    const signup = await request(app).post("/api/auth/signup").send({
+      email: "me@example.com",
+      password: "StrongPassword1!",
+      name: "Me User",
+    });
+    expect(signup.status).toBe(201);
+    const token = signup.body.token as string;
+    const userId = signup.body.user.id as string;
+
+    const meRes = await request(app)
+      .get("/api/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+    expect(meRes.status).toBe(200);
+    expect(meRes.body.user).toMatchObject({
+      id: userId,
+      email: "me@example.com",
+      name: "Me User",
+      role: "fan",
+    });
+    expect("passwordHash" in meRes.body.user).toBe(false);
+    expect("tokenVersion" in meRes.body.user).toBe(false);
+    expect(Object.keys(meRes.body.user).sort()).toEqual([
+      "createdAt",
+      "email",
+      "id",
+      "name",
+      "role",
+    ]);
+
+    // Authoritative DB changes reflect immediately on /me
+    await ctx.prisma.user.update({
+      where: { id: userId },
+      data: { name: "Updated Name", role: UserRole.ADMIN },
+    });
+    const updatedMe = await request(app)
+      .get("/api/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+    expect(updatedMe.status).toBe(200);
+    expect(updatedMe.body.user.name).toBe("Updated Name");
+    expect(updatedMe.body.user.role).toBe("admin");
+  });
+
+  it("revokes all existing JWTs on POST /api/auth/logout and rejects outdated tokenVersion", async () => {
+    const app = createApp(ctx);
+    await ctx.prisma.match.upsert({
+      where: { id: "demo" },
+      create: { id: "demo", name: "Demo", teamA: "India", teamB: "Australia", oversLimit: 20, nextSeq: 1, cycle: 1 },
+      update: {},
+    });
+
+    // Unauthenticated logout -> 401
+    expect((await request(app).post("/api/auth/logout")).status).toBe(401);
+
+    const signup = await request(app).post("/api/auth/signup").send({
+      email: "logout@example.com",
+      password: "StrongPassword1!",
+      name: "Logout User",
+    });
+    expect(signup.status).toBe(201);
+    const token1 = signup.body.token as string;
+    const userId = signup.body.user.id as string;
+
+    const login = await request(app).post("/api/auth/login").send({
+      email: "logout@example.com",
+      password: "StrongPassword1!",
+    });
+    expect(login.status).toBe(200);
+    expect("tokenVersion" in login.body.user).toBe(false);
+    const token2 = login.body.token as string;
+
+    // Both tokens work before logout
+    expect(
+      (await request(app).get("/api/auth/me").set("Authorization", `Bearer ${token1}`)).status,
+    ).toBe(200);
+    expect(
+      (await request(app).get("/api/auth/me").set("Authorization", `Bearer ${token2}`)).status,
+    ).toBe(200);
+
+    // Logout increments tokenVersion in DB -> invalidates ALL tokens issued for that user
+    const logoutRes = await request(app)
+      .post("/api/auth/logout")
+      .set("Authorization", `Bearer ${token1}`);
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.body).toEqual({ ok: true });
+
+    const userAfterLogout = await ctx.prisma.user.findUnique({ where: { id: userId } });
+    expect(userAfterLogout?.tokenVersion).toBe(1);
+
+    for (const oldToken of [token1, token2]) {
+      expect(
+        (await request(app).get("/api/auth/me").set("Authorization", `Bearer ${oldToken}`)).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(app)
+            .get("/api/matches/demo/predictions/me")
+            .set("Authorization", `Bearer ${oldToken}`)
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(app)
+            .post("/api/matches/demo/predictions")
+            .set("Authorization", `Bearer ${oldToken}`)
+            .send({ innings: 1, over: 0, bucket: "0-5" })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await request(app)
+            .post("/api/matches/demo/chat")
+            .set("Authorization", `Bearer ${oldToken}`)
+            .send({ text: "Should be rejected" })
+        ).status,
+      ).toBe(401);
+    }
+
+    // Logging in again issues a token with tokenVersion=1 that succeeds
+    const relogin = await request(app).post("/api/auth/login").send({
+      email: "logout@example.com",
+      password: "StrongPassword1!",
+    });
+    expect(relogin.status).toBe(200);
+    const token3 = relogin.body.token as string;
+    const claims3 = createJwtHelpers(ctx.env).verifyAccessToken(token3);
+    expect(claims3.tokenVersion).toBe(1);
+    expect(
+      (await request(app).get("/api/auth/me").set("Authorization", `Bearer ${token3}`)).status,
+    ).toBe(200);
+
+    // Direct DB tokenVersion increment (e.g. external revocation) immediately invalidates token3
+    await ctx.prisma.user.update({
+      where: { id: userId },
+      data: { tokenVersion: { increment: 1 } },
+    });
+    expect(
+      (await request(app).get("/api/auth/me").set("Authorization", `Bearer ${token3}`)).status,
+    ).toBe(401);
+
+    // Concurrent duplicate logouts with the same verified tokenVersion increment only ONCE (idempotent)
+    const relogin2 = await request(app).post("/api/auth/login").send({
+      email: "logout@example.com",
+      password: "StrongPassword1!",
+    });
+    const token4 = relogin2.body.token as string;
+    const beforeConcurrent = await ctx.prisma.user.findUnique({ where: { id: userId } });
+    const [lo1, lo2] = await Promise.all([
+      request(app).post("/api/auth/logout").set("Authorization", `Bearer ${token4}`),
+      request(app).post("/api/auth/logout").set("Authorization", `Bearer ${token4}`),
+    ]);
+    // Either lo2 arrives after lo1 committed (401) or both pass requireAuth concurrently (200),
+    // and in both cases tokenVersion increments strictly ONCE.
+    expect([200, 401]).toContain(lo1.status);
+    expect([200, 401]).toContain(lo2.status);
+    expect(lo1.status === 200 || lo2.status === 200).toBe(true);
+    const afterConcurrent = await ctx.prisma.user.findUnique({ where: { id: userId } });
+    expect(afterConcurrent?.tokenVersion).toBe((beforeConcurrent?.tokenVersion ?? 0) + 1);
   });
 });

@@ -15,7 +15,11 @@ import {
   verifyDummyPassword,
   verifyPassword,
 } from "../lib/password.js";
-import { PUBLIC_USER_SELECT, toAuthUser } from "../middleware/auth.js";
+import {
+  AUTH_USER_SELECT,
+  createAuthMiddleware,
+  toAuthUser,
+} from "../middleware/auth.js";
 import {
   checkRateLimitCount,
   clearRateLimitKey,
@@ -31,6 +35,10 @@ export function createAuthRouter(deps: {
   env: Pick<AppEnv, "authRateLimit">;
 }): ExpressRouter {
   const router = Router();
+  const { requireAuth } = createAuthMiddleware({
+    jwt: deps.jwt,
+    prisma: deps.prisma,
+  });
   const { windowSeconds, signupLimit, loginLimit, loginFailLimit } =
     deps.env.authRateLimit;
 
@@ -66,13 +74,14 @@ export function createAuthRouter(deps: {
             passwordHash,
             role: UserRole.FAN,
           },
-          select: PUBLIC_USER_SELECT,
+          select: AUTH_USER_SELECT,
         });
 
         const user = toAuthUser(created);
         const token = deps.jwt.signAccessToken({
           sub: user.id,
           role: user.role,
+          tokenVersion: created.tokenVersion,
         });
 
         res.status(201).json({ token, user });
@@ -119,7 +128,7 @@ export function createAuthRouter(deps: {
         const record = await deps.prisma.user.findUnique({
           where: { email },
           select: {
-            ...PUBLIC_USER_SELECT,
+            ...AUTH_USER_SELECT,
             passwordHash: true,
           },
         });
@@ -165,6 +174,7 @@ export function createAuthRouter(deps: {
         const token = deps.jwt.signAccessToken({
           sub: user.id,
           role: user.role,
+          tokenVersion: record.tokenVersion,
         });
 
         res.status(200).json({ token, user });
@@ -173,6 +183,38 @@ export function createAuthRouter(deps: {
       }
     },
   );
+
+  // Authoritative session verification endpoint returning ONLY the public user object.
+  router.get("/api/auth/me", requireAuth, (req, res, next) => {
+    if (!req.user) {
+      next(new AppError(401, "Authentication required", "UNAUTHORIZED"));
+      return;
+    }
+    res.status(200).json({ user: req.user });
+  });
+
+  // Token revocation via conditional tokenVersion increment.
+  // Design note: incrementing tokenVersion invalidates ALL active sessions/JWTs for this user.
+  // Filtering on the verified tokenVersion ensures concurrent duplicate logouts are idempotent.
+  router.post("/api/auth/logout", requireAuth, async (req, res, next) => {
+    try {
+      const userId = req.user?.id;
+      const expectedVersion = req.authTokenVersion;
+      if (!userId || expectedVersion === undefined) {
+        next(new AppError(401, "Authentication required", "UNAUTHORIZED"));
+        return;
+      }
+
+      await deps.prisma.user.updateMany({
+        where: { id: userId, tokenVersion: expectedVersion },
+        data: { tokenVersion: { increment: 1 } },
+      });
+
+      res.status(200).json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   return router;
 }

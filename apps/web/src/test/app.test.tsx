@@ -3,10 +3,16 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router-dom";
 import type { BallEvent } from "@krikbuzz/shared";
 import { ApiError, api, type MatchScoreboardView } from "../lib/api.ts";
-import { useAuthStore } from "../store/authStore.ts";
+import {
+  AUTH_STORAGE_KEY,
+  handleAuthStorageEvent,
+  readStoredAuth,
+  useAuthStore,
+} from "../store/authStore.ts";
 import { HomePage } from "../pages/HomePage.tsx";
 import { AuthModal } from "../components/AuthModal.tsx";
 import { BallFeed } from "../components/BallFeed.tsx";
+import { Navbar } from "../components/Navbar.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
 import { ScoreboardHeader } from "../components/ScoreboardHeader.tsx";
 import { ChatPanel } from "../components/ChatPanel.tsx";
@@ -118,6 +124,7 @@ beforeEach(() => {
   useAuthStore.setState({
     token: null,
     user: null,
+    authStatus: "unauthenticated",
     authModalOpen: false,
     authModalMode: "login",
     sessionExpiredNotice: false,
@@ -445,6 +452,382 @@ describe("AuthModal", () => {
     expect(
       await screen.findByText(/already exists/i),
     ).toBeInTheDocument();
+  });
+});
+
+function makeUnsignedJwt(expOffsetSeconds: number): string {
+  const encode = (obj: Record<string, unknown>) =>
+    btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const header = encode({ alg: "HS256", typ: "JWT" });
+  const payload = encode({
+    sub: "u1",
+    role: "fan",
+    tokenVersion: 0,
+    exp: Math.floor(Date.now() / 1000) + expOffsetSeconds,
+  });
+  return `${header}.${payload}.sig`;
+}
+
+describe("Auth session hydration, stale-401 protection, and cross-tab sync", () => {
+  it("validates persisted auth strictly and removes corrupt entries", () => {
+    window.localStorage.setItem(AUTH_STORAGE_KEY, "{not-json");
+    expect(readStoredAuth()).toBeNull();
+    expect(window.localStorage.getItem(AUTH_STORAGE_KEY)).toBeNull();
+
+    window.localStorage.setItem(
+      AUTH_STORAGE_KEY,
+      JSON.stringify({
+        token: "tok",
+        user: { id: "u1", email: "a@b.com", name: "A", role: "superadmin", createdAt: "2026-12-24T00:00:00.000Z" },
+      }),
+    );
+    expect(readStoredAuth()).toBeNull();
+    expect(window.localStorage.getItem(AUTH_STORAGE_KEY)).toBeNull();
+
+    window.localStorage.setItem(
+      AUTH_STORAGE_KEY,
+      JSON.stringify({
+        token: "tok",
+        user: { id: "u1", email: "a@b.com", name: "A", role: "fan", createdAt: "invalid-date" },
+      }),
+    );
+    expect(readStoredAuth()).toBeNull();
+    expect(window.localStorage.getItem(AUTH_STORAGE_KEY)).toBeNull();
+  });
+
+  it("verifies stored token via /api/auth/me before showing authenticated UI and updates stale user", async () => {
+    const validToken = makeUnsignedJwt(3600);
+    window.localStorage.setItem(
+      AUTH_STORAGE_KEY,
+      JSON.stringify({
+        token: validToken,
+        user: {
+          id: "u1",
+          email: "priya@example.com",
+          name: "Stale Name",
+          role: "admin",
+          createdAt: "2026-12-24T00:00:00.000Z",
+        },
+      }),
+    );
+
+    let resolveMe!: (value: { user: { id: string; email: string; name: string; role: "fan"; createdAt: string } }) => void;
+    const meSpy = vi.spyOn(api, "getMe").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveMe = resolve;
+        }),
+    );
+
+    act(() => {
+      useAuthStore.setState({ token: validToken, user: null, authStatus: "hydrating" });
+    });
+
+    render(
+      <MemoryRouter>
+        <Navbar />
+      </MemoryRouter>,
+    );
+
+    // While hydrating, neither stale Admin/name nor Login button renders as verified.
+    expect(screen.getByLabelText("Verifying session")).toBeInTheDocument();
+    expect(screen.queryByText("Stale Name")).not.toBeInTheDocument();
+    expect(screen.queryByText("Admin")).not.toBeInTheDocument();
+
+    const hydratePromise = useAuthStore.getState().hydrateSession();
+    expect(meSpy).toHaveBeenCalledWith(validToken);
+
+    await act(async () => {
+      resolveMe({
+        user: {
+          id: "u1",
+          email: "priya@example.com",
+          name: "Priya Live",
+          role: "fan",
+          createdAt: "2026-12-24T00:00:00.000Z",
+        },
+      });
+      await hydratePromise;
+    });
+
+    expect(useAuthStore.getState().authStatus).toBe("authenticated");
+    expect(screen.getByText("Priya Live")).toBeInTheDocument();
+    expect(screen.queryByText("Admin")).not.toBeInTheDocument();
+    expect(readStoredAuth()?.user.name).toBe("Priya Live");
+    expect(readStoredAuth()?.user.role).toBe("fan");
+  });
+
+  it("clears invalid/revoked and expired sessions cleanly during hydration", async () => {
+    const expiredToken = makeUnsignedJwt(-60);
+    window.localStorage.setItem(
+      AUTH_STORAGE_KEY,
+      JSON.stringify({
+        token: expiredToken,
+        user: { id: "u1", email: "a@b.com", name: "A", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      }),
+    );
+    const meSpy = vi.spyOn(api, "getMe");
+    act(() => {
+      useAuthStore.setState({ token: expiredToken, user: null, authStatus: "hydrating" });
+    });
+    await act(async () => {
+      await useAuthStore.getState().hydrateSession();
+    });
+    expect(meSpy).not.toHaveBeenCalled();
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().authStatus).toBe("unauthenticated");
+    expect(window.localStorage.getItem(AUTH_STORAGE_KEY)).toBeNull();
+
+    // Server 401 on non-expired revoked token clears storage cleanly
+    const revokedToken = makeUnsignedJwt(3600);
+    window.localStorage.setItem(
+      AUTH_STORAGE_KEY,
+      JSON.stringify({
+        token: revokedToken,
+        user: { id: "u1", email: "a@b.com", name: "A", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      }),
+    );
+    meSpy.mockRejectedValueOnce(new ApiError(401, "Invalid or expired token"));
+    act(() => {
+      useAuthStore.setState({ token: revokedToken, user: null, authStatus: "hydrating" });
+    });
+    await act(async () => {
+      await useAuthStore.getState().hydrateSession();
+    });
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(useAuthStore.getState().authStatus).toBe("unauthenticated");
+    expect(window.localStorage.getItem(AUTH_STORAGE_KEY)).toBeNull();
+  });
+
+  it("ignores stale 401 from an old session after another user signs in", async () => {
+    const tokenA = makeUnsignedJwt(3600);
+    const tokenB = makeUnsignedJwt(7200);
+    let resolveFetch!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      ),
+    );
+
+    act(() => {
+      useAuthStore.getState().setSession({
+        token: tokenA,
+        user: { id: "u1", email: "a@b.com", name: "Alice", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      });
+    });
+
+    const staleRequest = api.getMyPredictions("demo", 1).catch(() => null);
+
+    // Switch session to User B before User A's request finishes with 401
+    act(() => {
+      useAuthStore.getState().setSession({
+        token: tokenB,
+        user: { id: "u2", email: "b@b.com", name: "Bob", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      });
+    });
+
+    await act(async () => {
+      resolveFetch(
+        new Response(JSON.stringify({ error: "Invalid or expired token" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await staleRequest;
+    });
+
+    // User B MUST remain authenticated!
+    expect(useAuthStore.getState().token).toBe(tokenB);
+    expect(useAuthStore.getState().user?.id).toBe("u2");
+    expect(useAuthStore.getState().authStatus).toBe("authenticated");
+    expect(useAuthStore.getState().sessionExpiredNotice).toBe(false);
+    expect(useAuthStore.getState().authModalOpen).toBe(false);
+
+    // A 401 matching the CURRENT token (User B) DOES log out and flag expired session
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ error: "Invalid or expired token" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    await act(async () => {
+      await api.getMyPredictions("demo", 1).catch(() => null);
+    });
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(useAuthStore.getState().sessionExpiredNotice).toBe(true);
+    expect(useAuthStore.getState().authModalOpen).toBe(true);
+  });
+
+  it("synchronizes logout and account switching across tabs via storage events", async () => {
+    const tokenA = makeUnsignedJwt(3600);
+    const tokenB = makeUnsignedJwt(7200);
+    const userA = { id: "u1", email: "a@b.com", name: "Alice", role: "fan" as const, createdAt: "2026-12-24T00:00:00.000Z" };
+    const userB = { id: "u2", email: "b@b.com", name: "Bob", role: "admin" as const, createdAt: "2026-12-24T00:00:00.000Z" };
+
+    act(() => {
+      useAuthStore.getState().setSession({ token: tokenA, user: userA });
+    });
+
+    // Cross-tab logout (storage key removed)
+    window.localStorage.removeItem(AUTH_STORAGE_KEY);
+    act(() => {
+      handleAuthStorageEvent(new StorageEvent("storage", { key: AUTH_STORAGE_KEY }));
+    });
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(useAuthStore.getState().authStatus).toBe("unauthenticated");
+
+    // Cross-tab account switch (different token written -> re-verified via /api/auth/me)
+    const meSpy = vi.spyOn(api, "getMe").mockResolvedValueOnce({ user: userB });
+    window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: tokenB, user: userB }));
+    await act(async () => {
+      handleAuthStorageEvent(new StorageEvent("storage", { key: AUTH_STORAGE_KEY }));
+      await Promise.resolve();
+    });
+    expect(meSpy).toHaveBeenCalledWith(tokenB);
+    await waitFor(() => {
+      expect(useAuthStore.getState().authStatus).toBe("authenticated");
+      expect(useAuthStore.getState().user?.id).toBe("u2");
+      expect(useAuthStore.getState().user?.role).toBe("admin");
+    });
+  });
+
+  it("awaits an in-flight logout before submitting an immediate login", async () => {
+    const tokenA = makeUnsignedJwt(3600);
+    const tokenB = makeUnsignedJwt(7200);
+    const events: string[] = [];
+
+    let resolveLogout!: (value: { ok: boolean }) => void;
+    vi.spyOn(api, "logout").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          events.push("logout:start");
+          resolveLogout = (val) => {
+            events.push("logout:end");
+            resolve(val);
+          };
+        }),
+    );
+    const loginSpy = vi.spyOn(api, "login").mockImplementationOnce(async () => {
+      events.push("login:start");
+      return {
+        token: tokenB,
+        user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      };
+    });
+
+    act(() => {
+      useAuthStore.getState().setSession({
+        token: tokenA,
+        user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      });
+    });
+
+    // Click logout (starts in-flight POST /api/auth/logout), then immediately submit login
+    act(() => {
+      useAuthStore.getState().logout(false);
+      useAuthStore.setState({ authModalOpen: true, authModalMode: "login" });
+    });
+
+    render(<AuthModal />);
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "priya@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password123" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Log in$/i }));
+
+    // Login MUST NOT fire while logout is still in flight
+    await Promise.resolve();
+    expect(events).toEqual(["logout:start"]);
+    expect(loginSpy).not.toHaveBeenCalled();
+
+    // Once logout resolves, login proceeds cleanly and stores the new token
+    await act(async () => {
+      resolveLogout({ ok: true });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(events).toEqual(["logout:start", "logout:end", "login:start"]);
+      expect(useAuthStore.getState().token).toBe(tokenB);
+      expect(useAuthStore.getState().authStatus).toBe("authenticated");
+    });
+  });
+
+  it("exits hydrating state on transient 503 while preserving stored token and ignoring stale hydration", async () => {
+    const tokenA = makeUnsignedJwt(3600);
+    const tokenB = makeUnsignedJwt(7200);
+    window.localStorage.setItem(
+      AUTH_STORAGE_KEY,
+      JSON.stringify({
+        token: tokenA,
+        user: { id: "u1", email: "a@b.com", name: "Alice", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      }),
+    );
+
+    vi.spyOn(api, "getMe").mockRejectedValueOnce(new ApiError(503, "Service unavailable"));
+    act(() => {
+      useAuthStore.setState({ token: tokenA, user: null, authStatus: "hydrating" });
+    });
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <Navbar />
+      </MemoryRouter>,
+    );
+    expect(screen.getByLabelText("Verifying session")).toBeInTheDocument();
+
+    await act(async () => {
+      await useAuthStore.getState().hydrateSession();
+    });
+
+    // Not stuck on "Verifying session", unverified UI not shown, stored token preserved
+    expect(screen.queryByLabelText("Verifying session")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Log in$/i })).toBeInTheDocument();
+    expect(useAuthStore.getState().authStatus).toBe("unauthenticated");
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(readStoredAuth()?.token).toBe(tokenA);
+    unmount();
+
+    // Stale hydration response resolving AFTER a newer login MUST NOT overwrite the new session
+    let resolveStaleMe!: (val: { user: { id: string; email: string; name: string; role: "fan"; createdAt: string } }) => void;
+    vi.spyOn(api, "getMe").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStaleMe = resolve;
+        }),
+    );
+    act(() => {
+      useAuthStore.setState({ token: tokenA, user: null, authStatus: "hydrating" });
+    });
+    const staleHydration = useAuthStore.getState().hydrateSession();
+
+    // New login completes before stale /me responds
+    act(() => {
+      useAuthStore.getState().setSession({
+        token: tokenB,
+        user: { id: "u2", email: "b@b.com", name: "Bob", role: "admin", createdAt: "2026-12-24T00:00:00.000Z" },
+      });
+    });
+
+    await act(async () => {
+      resolveStaleMe({
+        user: { id: "u1", email: "a@b.com", name: "Alice", role: "fan", createdAt: "2026-12-24T00:00:00.000Z" },
+      });
+      await staleHydration;
+    });
+
+    expect(useAuthStore.getState().token).toBe(tokenB);
+    expect(useAuthStore.getState().user?.id).toBe("u2");
+    expect(useAuthStore.getState().user?.role).toBe("admin");
+    expect(useAuthStore.getState().authStatus).toBe("authenticated");
   });
 });
 

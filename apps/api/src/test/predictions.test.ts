@@ -94,10 +94,10 @@ describe("predictions, over locking, settlement, and leaderboard", () => {
     fanBId = fanB.id;
     fanCId = fanC.id;
 
-    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin" });
-    fanAToken = jwtHelpers.signAccessToken({ sub: fanA.id, role: "fan" });
-    fanBToken = jwtHelpers.signAccessToken({ sub: fanB.id, role: "fan" });
-    fanCToken = jwtHelpers.signAccessToken({ sub: fanC.id, role: "fan" });
+    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin", tokenVersion: 0 });
+    fanAToken = jwtHelpers.signAccessToken({ sub: fanA.id, role: "fan", tokenVersion: 0 });
+    fanBToken = jwtHelpers.signAccessToken({ sub: fanB.id, role: "fan", tokenVersion: 0 });
+    fanCToken = jwtHelpers.signAccessToken({ sub: fanC.id, role: "fan", tokenVersion: 0 });
   });
 
   afterAll(async () => {

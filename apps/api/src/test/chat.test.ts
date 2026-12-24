@@ -139,8 +139,8 @@ describe("moderated realtime fan chat", () => {
     });
 
     fanId = fan.id;
-    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan" });
-    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin" });
+    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan", tokenVersion: 0 });
+    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin", tokenVersion: 0 });
   });
 
   afterEach(async () => {

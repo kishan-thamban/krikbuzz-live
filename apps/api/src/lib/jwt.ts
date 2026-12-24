@@ -8,6 +8,7 @@ export const JWT_AUDIENCE = "krikbuzz-live-client";
 export interface AccessTokenClaims {
   sub: string;
   role: UserRole;
+  tokenVersion: number;
 }
 
 export interface JwtHelpers {
@@ -26,7 +27,11 @@ export function createJwtHelpers(
         audience: JWT_AUDIENCE,
         expiresIn: env.jwtExpiresIn as SignOptions["expiresIn"],
       };
-      return jwt.sign({ sub: claims.sub, role: claims.role }, env.jwtSecret, options);
+      return jwt.sign(
+        { sub: claims.sub, role: claims.role, tokenVersion: claims.tokenVersion },
+        env.jwtSecret,
+        options,
+      );
     },
 
     verifyAccessToken(token: string): AccessTokenClaims {
@@ -41,12 +46,19 @@ export function createJwtHelpers(
         decoded === null ||
         typeof decoded.sub !== "string" ||
         decoded.sub.length === 0 ||
-        (decoded.role !== "fan" && decoded.role !== "admin")
+        (decoded.role !== "fan" && decoded.role !== "admin") ||
+        typeof decoded.tokenVersion !== "number" ||
+        !Number.isInteger(decoded.tokenVersion) ||
+        decoded.tokenVersion < 0
       ) {
         throw new Error("Invalid access token claims");
       }
 
-      return { sub: decoded.sub, role: decoded.role };
+      return {
+        sub: decoded.sub,
+        role: decoded.role,
+        tokenVersion: decoded.tokenVersion,
+      };
     },
   };
 }

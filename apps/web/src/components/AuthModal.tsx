@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Eye, EyeOff, Loader2, X } from "lucide-react";
 import { loginRequestSchema, signupRequestSchema } from "@krikbuzz/shared";
 import { api, ApiError } from "../lib/api.ts";
-import { useAuthStore } from "../store/authStore.ts";
+import { awaitPendingLogout, useAuthStore } from "../store/authStore.ts";
 import { BrandMark } from "./ui/BrandMark.tsx";
 
 export function AuthModal() {
@@ -111,6 +111,7 @@ export function AuthModal() {
     }
     setSubmitting(true);
     try {
+      await awaitPendingLogout();
       const res = await api.login(parsed.data);
       setSession(res);
       setPassword("");

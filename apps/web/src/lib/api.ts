@@ -1,5 +1,6 @@
 import type {
   AuthResponse,
+  AuthUser,
   BallEvent,
   CapabilitiesResponse,
   Innings,
@@ -79,12 +80,12 @@ export interface ChatMessageRecord {
   createdAt: string;
 }
 
-let onUnauthorizedCallback: (() => void) | null = null;
+let onUnauthorizedCallback: ((failedToken: string | null) => void) | null = null;
 let tokenProvider: () => string | null = () => null;
 
 export function configureApiAuth(options: {
   getToken: () => string | null;
-  onUnauthorized: () => void;
+  onUnauthorized: (failedToken: string | null) => void;
 }): void {
   tokenProvider = options.getToken;
   onUnauthorizedCallback = options.onUnauthorized;
@@ -93,17 +94,19 @@ export function configureApiAuth(options: {
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
-  config: { auth?: boolean; triggerLogoutOn401?: boolean } = {},
+  config: { auth?: boolean; triggerLogoutOn401?: boolean; tokenOverride?: string | null } = {},
 ): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
+  let requestToken: string | null = null;
   if (config.auth) {
-    const token = tokenProvider();
-    if (token) {
-      headers.set("Authorization", `Bearer ${token}`);
+    requestToken =
+      config.tokenOverride !== undefined ? config.tokenOverride : tokenProvider();
+    if (requestToken && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${requestToken}`);
     }
   }
 
@@ -113,7 +116,7 @@ async function apiRequest<T>(
   });
 
   if (response.status === 401 && config.auth && config.triggerLogoutOn401 !== false) {
-    onUnauthorizedCallback?.();
+    onUnauthorizedCallback?.(requestToken);
   }
 
   let data: Record<string, unknown> | null = null;
@@ -157,6 +160,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     });
+  },
+
+  getMe(tokenOverride?: string | null): Promise<{ user: AuthUser }> {
+    return apiRequest<{ user: AuthUser }>(
+      "/api/auth/me",
+      {},
+      { auth: true, triggerLogoutOn401: false, tokenOverride },
+    );
+  },
+
+  logout(tokenOverride?: string | null): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>(
+      "/api/auth/logout",
+      { method: "POST" },
+      { auth: true, triggerLogoutOn401: false, tokenOverride },
+    );
   },
 
   listMatches(): Promise<{ matches: MatchScoreboardView[] }> {

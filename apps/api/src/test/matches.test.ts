@@ -62,8 +62,8 @@ describe("match APIs, scoring, sequencing, and rollback", () => {
       },
     });
 
-    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin" });
-    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan" });
+    adminToken = jwtHelpers.signAccessToken({ sub: admin.id, role: "admin", tokenVersion: 0 });
+    fanToken = jwtHelpers.signAccessToken({ sub: fan.id, role: "fan", tokenVersion: 0 });
   });
 
   afterAll(async () => {
