@@ -11,12 +11,14 @@ export {
   listMatchesWithScores,
   MatchCompletedError,
   MatchNotFoundError,
+  pruneOldCycleBalls,
   toBallEvent,
   type AppendDeliveryOptions,
   type AppendDeliveryResult,
   type ListBallsOptions,
   type ListBallsResult,
   type MatchScoreboardView,
+  type PruneOldCycleBallsOptions,
 } from "./balls.js";
 export {
   claimBallOutboxEvents,

@@ -18,6 +18,18 @@ const workerEnvSchema = z.object({
   OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(10),
   OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().min(50).max(60000).default(2000),
   OUTBOX_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
+  BALL_RETENTION_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  BALL_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
+  BALL_RETENTION_KEEP_COMPLETED_CYCLES: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .default(1),
+  BALL_RETENTION_BATCH_SIZE: z.coerce.number().int().min(1).max(5000).default(500),
   RECONCILE_INTERVAL_MS: z.coerce.number().int().min(5000).max(600000).default(120000),
   COMMENTARY_ENABLED: z
     .enum(["true", "false"])
@@ -45,6 +57,12 @@ export interface WorkerEnv {
   readonly outboxMaxAttempts: number;
   readonly outboxBackoffBaseMs: number;
   readonly outboxRetentionDays: number;
+  readonly ballRetention: {
+    readonly enabled: boolean;
+    readonly retentionDays: number;
+    readonly keepCompletedCycles: number;
+    readonly batchSize: number;
+  };
   readonly reconcileIntervalMs: number;
   readonly commentary: {
     readonly enabled: boolean;
@@ -127,6 +145,12 @@ export function loadWorkerEnv(
     outboxMaxAttempts: data.OUTBOX_MAX_ATTEMPTS,
     outboxBackoffBaseMs: data.OUTBOX_BACKOFF_BASE_MS,
     outboxRetentionDays: data.OUTBOX_RETENTION_DAYS,
+    ballRetention: Object.freeze({
+      enabled: data.BALL_RETENTION_ENABLED,
+      retentionDays: data.BALL_RETENTION_DAYS,
+      keepCompletedCycles: data.BALL_RETENTION_KEEP_COMPLETED_CYCLES,
+      batchSize: data.BALL_RETENTION_BATCH_SIZE,
+    }),
     reconcileIntervalMs: data.RECONCILE_INTERVAL_MS,
     commentary: Object.freeze({
       enabled: data.COMMENTARY_ENABLED,

@@ -1,4 +1,9 @@
-import { createPrismaClient, reconcileUnsettledOvers, type PrismaClient } from "@krikbuzz/db";
+import {
+  createPrismaClient,
+  pruneOldCycleBalls,
+  reconcileUnsettledOvers,
+  type PrismaClient,
+} from "@krikbuzz/db";
 import { createOpenAiCompatibleLlmClient, type LlmClient } from "@krikbuzz/shared";
 import { Redis } from "ioredis";
 import { CommentaryWorker } from "./commentary.js";
@@ -6,11 +11,14 @@ import type { WorkerEnv } from "./env.js";
 import { OutboxRelay } from "./outboxRelay.js";
 import { DemoMatchSimulator, type SimulatorMetrics } from "./simulator.js";
 
+export const BALL_RETENTION_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+
 export type WorkerComponent =
   | "simulator"
   | "outbox"
   | "commentary"
-  | "reconciliation";
+  | "reconciliation"
+  | "retention";
 
 export interface WorkerRuntimeMetrics extends SimulatorMetrics {
   outboxPolls: number;
@@ -234,6 +242,42 @@ export function startWorkerRuntime(
     void runReconciliation();
   }, reconcileIntervalMs);
 
+  let pruningBalls = false;
+  let ballRetentionInterval: NodeJS.Timeout | null = null;
+  if (env.ballRetention.enabled) {
+    const runBallRetentionSweep = async (): Promise<void> => {
+      if (!running || pruningBalls || isIdle()) return;
+      pruningBalls = true;
+      try {
+        const deletedCount = await pruneOldCycleBalls(prisma, {
+          retentionDays: env.ballRetention.retentionDays,
+          keepCompletedCycles: env.ballRetention.keepCompletedCycles,
+          batchSize: env.ballRetention.batchSize,
+        });
+        if (deletedCount > 0) {
+          console.log(
+            JSON.stringify({
+              level: "info",
+              event: "balls_pruned",
+              deletedCount,
+              retentionDays: env.ballRetention.retentionDays,
+              keepCompletedCycles: env.ballRetention.keepCompletedCycles,
+              batchSize: env.ballRetention.batchSize,
+            }),
+          );
+        }
+      } catch (err) {
+        recordError("retention", err);
+      } finally {
+        pruningBalls = false;
+      }
+    };
+
+    ballRetentionInterval = setInterval(() => {
+      void runBallRetentionSweep();
+    }, BALL_RETENTION_SWEEP_INTERVAL_MS);
+  }
+
   // Enable relay.nudge() while driving the fallback timer ourselves so idle
   // polling pauses cleanly when zero viewers are connected.
   relay.start({ enableTimer: false });
@@ -241,7 +285,7 @@ export function startWorkerRuntime(
   commentaryWorker?.start();
   simulator.start();
   console.log(
-    `Krikbuzz Live Worker started (demo="${env.demoMatchId}", sim=${env.simulatorIntervalMs}ms, lockTtl=${env.simulatorLockTtlMs}ms, idlePause=${env.simulatorIdlePauseMs}ms, outboxPoll=${env.outboxPollIntervalMs}ms, reconcile=${reconcileIntervalMs}ms, commentary=${commentaryWorker ? "enabled" : "disabled"}).`,
+    `Krikbuzz Live Worker started (demo="${env.demoMatchId}", sim=${env.simulatorIntervalMs}ms, lockTtl=${env.simulatorLockTtlMs}ms, idlePause=${env.simulatorIdlePauseMs}ms, outboxPoll=${env.outboxPollIntervalMs}ms, reconcile=${reconcileIntervalMs}ms, commentary=${commentaryWorker ? "enabled" : "disabled"}, ballRetention=${env.ballRetention.enabled ? "enabled" : "disabled"}).`,
   );
 
   const notifyActivity = (): void => {
@@ -259,6 +303,10 @@ export function startWorkerRuntime(
     stopped = true;
     running = false;
     clearInterval(reconcileInterval);
+    if (ballRetentionInterval) {
+      clearInterval(ballRetentionInterval);
+      ballRetentionInterval = null;
+    }
     if (relayTimer) {
       clearTimeout(relayTimer);
       relayTimer = null;

@@ -419,3 +419,87 @@ export async function appendNextBall(
     };
   });
 }
+
+export interface PruneOldCycleBallsOptions {
+  /** Minimum age (days) based on Ball.timestamp before a historical cycle ball is eligible (default: 7). */
+  retentionDays?: number;
+  /** Number of completed cycles prior to Match.cycle to retain (default: 1, preserving active + previous). */
+  keepCompletedCycles?: number;
+  /** Maximum rows deleted per sweep (default: 500). */
+  batchSize?: number;
+  /** Optional match filter. */
+  matchId?: string;
+}
+
+const BALL_RETENTION_LOCK_KEY = "krikbuzz:prune_old_cycle_balls";
+
+/**
+ * Safely prunes old, settled, published historical-cycle Ball rows in bounded batches.
+ * - Never deletes active cycle or the last `keepCompletedCycles` completed cycles.
+ * - Never deletes rows newer than `retentionDays` (based on `Ball.timestamp`).
+ * - Never deletes a cycle that still has any unsettled Prediction (`settledAt IS NULL`).
+ * - Never deletes a Ball referenced by any non-PUBLISHED OutboxEvent (PENDING, PROCESSING, FAILED),
+ *   checked against both `aggregateId = Ball.id` (BALL_COMMITTED / COMMENTARY_UPDATED)
+ *   and `(seq IS NOT NULL AND seq = Ball.seq)` for the same match.
+ * - Never locks Match rows (`FOR UPDATE OF b SKIP LOCKED` locks only candidate Ball rows).
+ * - Uses a non-blocking PostgreSQL transaction advisory lock so concurrent sweeps cannot
+ *   run simultaneously or exceed `batchSize` globally.
+ * - Never deletes Match, Prediction, ChatMessage, or OutboxEvent rows, and never modifies
+ *   Match.cycle or Match.nextSeq.
+ */
+export async function pruneOldCycleBalls(
+  prisma: PrismaClient,
+  options: PruneOldCycleBallsOptions = {},
+): Promise<number> {
+  const retentionDays = Math.min(365, Math.max(1, Math.floor(options.retentionDays ?? 7)));
+  const keepCompletedCycles = Math.min(
+    50,
+    Math.max(1, Math.floor(options.keepCompletedCycles ?? 1)),
+  );
+  const batchSize = Math.min(5000, Math.max(1, Math.floor(options.batchSize ?? 500)));
+  const matchId = options.matchId ?? null;
+
+  return prisma.$transaction(async (tx) => {
+    const lockRows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+      SELECT pg_try_advisory_xact_lock(hashtext(${BALL_RETENTION_LOCK_KEY})) AS locked
+    `;
+    if (!lockRows[0]?.locked) {
+      return 0;
+    }
+
+    const deleted = await tx.$executeRaw`
+      WITH candidate AS (
+        SELECT b."id"
+        FROM "Ball" b
+        INNER JOIN "Match" m ON m."id" = b."matchId"
+        WHERE b."cycle" < (m."cycle" - ${keepCompletedCycles})
+          AND b."timestamp" < NOW() - make_interval(days => ${retentionDays})
+          AND (CAST(${matchId} AS text) IS NULL OR b."matchId" = ${matchId})
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "Prediction" p
+            WHERE p."matchId" = b."matchId"
+              AND p."cycle" = b."cycle"
+              AND p."settledAt" IS NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "OutboxEvent" o
+            WHERE o."matchId" = b."matchId"
+              AND o."status" <> 'PUBLISHED'
+              AND (
+                o."aggregateId" = b."id"
+                OR (o."seq" IS NOT NULL AND o."seq" = b."seq")
+              )
+          )
+        ORDER BY b."timestamp" ASC, b."seq" ASC
+        LIMIT ${batchSize}
+        FOR UPDATE OF b SKIP LOCKED
+      )
+      DELETE FROM "Ball" b
+      USING candidate
+      WHERE b."id" = candidate."id"
+    `;
+    return Number(deleted);
+  });
+}
