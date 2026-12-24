@@ -169,4 +169,246 @@ describe("MatchSocketClient", () => {
     vi.advanceTimersByTime(10000);
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
+
+  it("recovers from synchronous WebSocket constructor throws without halting retries", () => {
+    let shouldThrow = true;
+    const ThrowingWs = class extends FakeWebSocket {
+      constructor(url: string) {
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error("Transient mobile WebView error");
+        }
+        super(url);
+      }
+    };
+    vi.stubGlobal("WebSocket", ThrowingWs);
+
+    const statuses: string[] = [];
+    const client = new MatchSocketClient("demo", {
+      getLastBallSeq: () => 2,
+      onStatusChange: (s) => statuses.push(s),
+      onBall: vi.fn(),
+      onCommentary: vi.fn(),
+      onChat: vi.fn(),
+      onLeaderboard: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    client.connect();
+    expect(statuses[statuses.length - 1]).toBe("reconnecting");
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    vi.advanceTimersByTime(1000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.instances[0]!.url).toContain("since=2");
+    client.disconnect();
+  });
+
+  it("aborts a hung CONNECTING handshake after connectTimeoutMs and retries", () => {
+    const client = new MatchSocketClient(
+      "demo",
+      {
+        getLastBallSeq: () => 5,
+        onStatusChange: vi.fn(),
+        onBall: vi.fn(),
+        onCommentary: vi.fn(),
+        onChat: vi.fn(),
+        onLeaderboard: vi.fn(),
+        onError: vi.fn(),
+      },
+      { connectTimeoutMs: 4000 },
+    );
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    expect(ws1.readyState).toBe(FakeWebSocket.CONNECTING);
+
+    // Timeout aborts hung handshake and schedules reconnect
+    vi.advanceTimersByTime(4000);
+    expect(ws1.closeCalls).toBe(1);
+
+    vi.advanceTimersByTime(1000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(FakeWebSocket.instances[1]!.url).toContain("since=5");
+    client.disconnect();
+  });
+
+  it("triggers conservative onStaleCheck without closing socket until caller decides, and pauses when hidden", () => {
+    const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+
+    try {
+      const onStaleCheck = vi.fn();
+      const client = new MatchSocketClient(
+        "demo",
+        {
+          getLastBallSeq: () => 7,
+          onStatusChange: vi.fn(),
+          onBall: vi.fn(),
+          onCommentary: vi.fn(),
+          onChat: vi.fn(),
+          onLeaderboard: vi.fn(),
+          onError: vi.fn(),
+          onStaleCheck,
+        },
+        { staleCheckIntervalMs: 10_000 },
+      );
+
+      client.connect();
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.simulateOpen();
+
+      // Quiet period triggers onStaleCheck but does NOT close the healthy socket
+      vi.advanceTimersByTime(10_000);
+      expect(onStaleCheck).toHaveBeenCalledTimes(1);
+      expect(ws1.closeCalls).toBe(0);
+
+      // Caller marks healthy -> stays open with no reconnect churn
+      client.markHealthy();
+      expect(FakeWebSocket.instances).toHaveLength(1);
+
+      // Hidden tab pauses watchdog
+      hidden = true;
+      client.pauseWatchdog();
+      vi.advanceTimersByTime(30_000);
+      expect(onStaleCheck).toHaveBeenCalledTimes(1);
+
+      // Returning to foreground & verifying zombie triggers reconnectNow()
+      hidden = false;
+      client.reconnectNow();
+      expect(ws1.closeCalls).toBe(1);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(FakeWebSocket.instances[1]!.url).toContain("since=7");
+
+      // Disconnect cleans up all timers
+      const ws2 = FakeWebSocket.instances[1]!;
+      ws2.simulateOpen();
+      client.disconnect();
+      vi.advanceTimersByTime(30_000);
+      expect(onStaleCheck).toHaveBeenCalledTimes(1);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+    } finally {
+      if (origHidden) Object.defineProperty(document, "hidden", origHidden);
+      else Reflect.deleteProperty(document, "hidden");
+    }
+  });
+
+  it("handles offline/online cleanly without losing cursor or spamming retries", () => {
+    const statuses: string[] = [];
+    const client = new MatchSocketClient("demo", {
+      getLastBallSeq: () => 9,
+      onStatusChange: (s) => statuses.push(s),
+      onBall: vi.fn(),
+      onCommentary: vi.fn(),
+      onChat: vi.fn(),
+      onLeaderboard: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.simulateOpen();
+
+    client.handleOffline();
+    expect(ws1.closeCalls).toBe(1);
+    expect(statuses[statuses.length - 1]).toBe("disconnected");
+
+    // No retry spam while offline
+    vi.advanceTimersByTime(20_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    // Online immediately reconnects using latest cursor
+    client.reconnectNow();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(FakeWebSocket.instances[1]!.url).toContain("since=9");
+    client.disconnect();
+  });
+
+  it("ignores stale onclose from a replaced socket and resets backoff on reconnectNow()", () => {
+    const client = new MatchSocketClient("demo", {
+      getLastBallSeq: () => 4,
+      onStatusChange: vi.fn(),
+      onBall: vi.fn(),
+      onCommentary: vi.fn(),
+      onChat: vi.fn(),
+      onLeaderboard: vi.fn(),
+      onError: vi.fn(),
+    });
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    // Grow backoff by failing several times (500ms -> 1s -> 2s -> 4s)
+    ws1.simulateClose();
+    vi.advanceTimersByTime(1000);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.simulateClose();
+    vi.advanceTimersByTime(1500);
+    const ws3 = FakeWebSocket.instances[2]!;
+    ws3.simulateClose();
+
+    // Save old handler reference before reconnectNow clears it
+    const staleOnClose = ws3.onclose;
+    client.reconnectNow();
+    expect(FakeWebSocket.instances).toHaveLength(4);
+    const ws4 = FakeWebSocket.instances[3]!;
+
+    // Firing stale onclose must NOT tear down ws4 or schedule a duplicate socket
+    staleOnClose?.();
+    vi.advanceTimersByTime(10_000);
+    expect(FakeWebSocket.instances).toHaveLength(4);
+
+    // Backoff was reset by reconnectNow() -> closing ws4 retries within ~750ms (not 4s+)
+    ws4.simulateClose();
+    vi.advanceTimersByTime(800);
+    expect(FakeWebSocket.instances).toHaveLength(5);
+    client.disconnect();
+  });
+
+  it("keeps a single watchdog timer during rapid message bursts and fires only after real silence", () => {
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+    const onStaleCheck = vi.fn();
+
+    const client = new MatchSocketClient(
+      "demo",
+      {
+        getLastBallSeq: () => 1,
+        onStatusChange: vi.fn(),
+        onBall: vi.fn(),
+        onCommentary: vi.fn(),
+        onChat: vi.fn(),
+        onLeaderboard: vi.fn(),
+        onError: vi.fn(),
+        onStaleCheck,
+      },
+      { staleCheckIntervalMs: 10_000 },
+    );
+
+    client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    clearTimeoutSpy.mockClear();
+
+    // Deliver a burst of 20 messages at t=5s -> must NOT clear/recreate watchdog timer!
+    vi.advanceTimersByTime(5_000);
+    for (let i = 0; i < 20; i++) {
+      ws.simulateMessage({ type: "chat", id: `c-${i}`, matchId: "demo", userId: "u1", userName: "A", text: "hi", createdAt: "2026-12-24T04:00:00.000Z" });
+    }
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(0);
+
+    // At t=10s (only 5s since burst), watchdog wakes, sees activity, sleeps remaining 5s — NO stale check!
+    vi.advanceTimersByTime(5_000);
+    expect(onStaleCheck).toHaveBeenCalledTimes(0);
+
+    // At t=15s (full 10s silence since burst), onStaleCheck fires once
+    vi.advanceTimersByTime(5_000);
+    expect(onStaleCheck).toHaveBeenCalledTimes(1);
+
+    // rescheduleStaleCheck schedules a follow-up check after 3s
+    client.rescheduleStaleCheck(3_000);
+    vi.advanceTimersByTime(3_000);
+    expect(onStaleCheck).toHaveBeenCalledTimes(2);
+
+    client.disconnect();
+  });
 });
