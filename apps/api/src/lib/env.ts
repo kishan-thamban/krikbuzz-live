@@ -75,6 +75,10 @@ const rawEnvSchema = z.object({
   LLM_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
   ASK_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
   ASK_RATE_WINDOW_SEC: z.coerce.number().int().min(1).default(60),
+  COMMENTARY_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
   EMBED_WORKER: z
     .enum(["true", "false"])
     .default("false")
@@ -110,6 +114,7 @@ export interface AppEnv {
     readonly limit: number;
     readonly windowSeconds: number;
   };
+  readonly commentaryEnabled: boolean;
   readonly embedWorker: boolean;
 }
 
@@ -221,6 +226,7 @@ export function loadEnv(
       limit: data.ASK_RATE_LIMIT,
       windowSeconds: data.ASK_RATE_WINDOW_SEC,
     }),
+    commentaryEnabled: data.COMMENTARY_ENABLED,
     embedWorker: data.EMBED_WORKER,
   });
 }

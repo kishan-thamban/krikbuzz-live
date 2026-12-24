@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, ArrowLeft, RefreshCw } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
+import type { CapabilitiesResponse } from "@krikbuzz/shared";
 import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
 import { BallFeed } from "../components/BallFeed.tsx";
 import { ChatPanel } from "../components/ChatPanel.tsx";
@@ -8,6 +9,7 @@ import { MatchFigures } from "../components/MatchFigures.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
 import { ScoreboardHeader } from "../components/ScoreboardHeader.tsx";
 import { useMatchStream } from "../hooks/useMatchStream.ts";
+import { api } from "../lib/api.ts";
 
 type MobileTab = "live" | "predict" | "chat" | "ask";
 type DesktopRailTab = "predict" | "chat" | "ask";
@@ -34,6 +36,22 @@ function MatchView({ id }: { id: string }) {
 
   const [mobileTab, setMobileTab] = useState<MobileTab>("live");
   const [railTab, setRailTab] = useState<DesktopRailTab>("predict");
+  const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getCapabilities()
+      .then((res) => {
+        if (!cancelled) setCapabilities(res);
+      })
+      .catch(() => {
+        if (!cancelled) setCapabilities(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const firstInningsBattingTeam = derived
     ? stream.orderedBalls.find(
@@ -147,7 +165,11 @@ function MatchView({ id }: { id: string }) {
                 striker={derived.state.striker}
                 nonStriker={derived.state.nonStriker}
               />
-              <BallFeed balls={stream.orderedBalls} loading={false} />
+              <BallFeed
+                balls={stream.orderedBalls}
+                loading={false}
+                commentaryEnabled={capabilities?.commentary}
+              />
             </div>
 
             {/* Interactive fan rail (desktop tabs + mobile tab switch — kept mounted) */}
@@ -214,6 +236,7 @@ function MatchView({ id }: { id: string }) {
                   matchId={matchMeta.id}
                   messages={stream.chatMessages}
                   onMessageAccepted={appendAcceptedChat}
+                  moderationConfigured={capabilities?.chatModeration}
                 />
               </div>
 
@@ -226,7 +249,10 @@ function MatchView({ id }: { id: string }) {
                       : "hidden"
                 }
               >
-                <AskMatchPanel matchId={matchMeta.id} />
+                <AskMatchPanel
+                  matchId={matchMeta.id}
+                  providerConfigured={capabilities?.askMatch}
+                />
               </div>
             </aside>
           </div>

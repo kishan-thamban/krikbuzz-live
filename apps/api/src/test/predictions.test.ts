@@ -639,4 +639,93 @@ describe("predictions, over locking, settlement, and leaderboard", () => {
     expect((await request(app).get("/api/matches/demo/leaderboard?cycle=0")).status).toBe(400);
     expect((await request(app).get("/api/matches/missing/leaderboard")).status).toBe(404);
   });
+
+  it("returns only the authenticated user's persisted predictions for the active or requested cycle", async () => {
+    const app = createApp(ctx);
+
+    // Unauthenticated -> 401
+    expect((await request(app).get("/api/matches/demo/predictions/me")).status).toBe(401);
+
+    // Unknown match -> 404
+    expect(
+      (
+        await request(app)
+          .get("/api/matches/missing/predictions/me")
+          .set("Authorization", `Bearer ${fanAToken}`)
+      ).status,
+    ).toBe(404);
+
+    // Invalid cycle -> 400
+    expect(
+      (
+        await request(app)
+          .get("/api/matches/demo/predictions/me?cycle=0")
+          .set("Authorization", `Bearer ${fanAToken}`)
+      ).status,
+    ).toBe(400);
+
+    // Seed cycle 1 predictions for Fan A and Fan B, plus cycle 1 on active cycle 2 match
+    const c1FanA = await request(app)
+      .post("/api/matches/demo/predictions")
+      .set("Authorization", `Bearer ${fanAToken}`)
+      .send({ innings: 1, over: 0, bucket: "6-10" });
+    expect(c1FanA.status).toBe(201);
+
+    const c1FanB = await request(app)
+      .post("/api/matches/demo/predictions")
+      .set("Authorization", `Bearer ${fanBToken}`)
+      .send({ innings: 1, over: 0, bucket: "0-5" });
+    expect(c1FanB.status).toBe(201);
+
+    // Client-supplied userId query param MUST be ignored (strictly scoped to req.user.id)
+    const fanAMine = await request(app)
+      .get(`/api/matches/demo/predictions/me?userId=${fanBId}`)
+      .set("Authorization", `Bearer ${fanAToken}`);
+    expect(fanAMine.status).toBe(200);
+    expect(fanAMine.body.matchId).toBe("demo");
+    expect(fanAMine.body.cycle).toBe(1);
+    expect(fanAMine.body.predictions).toHaveLength(1);
+    expect(fanAMine.body.predictions[0]).toMatchObject({
+      userId: fanAId,
+      cycle: 1,
+      innings: 1,
+      over: 0,
+      bucket: "6-10",
+    });
+
+    // Fan B sees only Fan B's prediction
+    const fanBMine = await request(app)
+      .get("/api/matches/demo/predictions/me")
+      .set("Authorization", `Bearer ${fanBToken}`);
+    expect(fanBMine.status).toBe(200);
+    expect(fanBMine.body.predictions).toHaveLength(1);
+    expect(fanBMine.body.predictions[0].userId).toBe(fanBId);
+    expect(fanBMine.body.predictions[0].bucket).toBe("0-5");
+
+    // Duplicate protection remains enforced
+    expect(
+      (
+        await request(app)
+          .post("/api/matches/demo/predictions")
+          .set("Authorization", `Bearer ${fanAToken}`)
+          .send({ innings: 1, over: 0, bucket: "11+" })
+      ).status,
+    ).toBe(409);
+
+    // Explicit ?cycle= filtering works when match advances to cycle 2
+    await ctx.prisma.match.update({ where: { id: "demo" }, data: { cycle: 2 } });
+    const c2Default = await request(app)
+      .get("/api/matches/demo/predictions/me")
+      .set("Authorization", `Bearer ${fanAToken}`);
+    expect(c2Default.status).toBe(200);
+    expect(c2Default.body.cycle).toBe(2);
+    expect(c2Default.body.predictions).toEqual([]);
+
+    const c1Explicit = await request(app)
+      .get("/api/matches/demo/predictions/me?cycle=1")
+      .set("Authorization", `Bearer ${fanAToken}`);
+    expect(c1Explicit.status).toBe(200);
+    expect(c1Explicit.body.cycle).toBe(1);
+    expect(c1Explicit.body.predictions).toHaveLength(1);
+  });
 });

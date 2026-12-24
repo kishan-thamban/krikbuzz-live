@@ -152,6 +152,14 @@ export const askResponseSchema = z.object({
   answer: z.string().min(1),
 });
 
+export const capabilitiesResponseSchema = z.object({
+  chatModeration: z.boolean(),
+  askMatch: z.boolean(),
+  commentary: z.boolean(),
+});
+
+export type CapabilitiesResponse = z.infer<typeof capabilitiesResponseSchema>;
+
 export const matchIdParamSchema = z.object({
   id: z.string().trim().min(1).max(128),
 });

@@ -13,13 +13,37 @@ import { toBallEvent } from "./balls.js";
 
 /**
  * Lists persisted deliveries that still lack generated commentary (`commentary IS NULL`).
+ * By default scopes strictly to each match's active cycle (`b.cycle = m.cycle`) so
+ * old uncommented demo cycles never waste LLM quota or delay live deliveries.
  * Ordered per match by ascending `seq`.
  */
 export async function listBallsNeedingCommentary(
   prisma: PrismaClient,
-  options: { matchId?: string; limit?: number } = {},
+  options: { matchId?: string; limit?: number; activeCycleOnly?: boolean } = {},
 ): Promise<BallEvent[]> {
   const limit = Math.min(Math.max(options.limit ?? 10, 1), 50);
+  const activeCycleOnly = options.activeCycleOnly ?? true;
+  const matchId = options.matchId ?? null;
+
+  if (activeCycleOnly) {
+    const ids = await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT b."id"
+      FROM "Ball" b
+      INNER JOIN "Match" m ON m."id" = b."matchId"
+      WHERE b."commentary" IS NULL
+        AND b."cycle" = m."cycle"
+        AND (CAST(${matchId} AS text) IS NULL OR b."matchId" = ${matchId})
+      ORDER BY b."matchId" ASC, b."seq" ASC
+      LIMIT ${limit}
+    `;
+    if (ids.length === 0) return [];
+    const rows = await prisma.ball.findMany({
+      where: { id: { in: ids.map((r) => r.id) } },
+      orderBy: [{ matchId: "asc" }, { seq: "asc" }],
+    });
+    return rows.map(toBallEvent);
+  }
+
   const rows = await prisma.ball.findMany({
     where: {
       commentary: null,

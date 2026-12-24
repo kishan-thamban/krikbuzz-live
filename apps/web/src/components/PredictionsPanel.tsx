@@ -41,6 +41,7 @@ export function PredictionsPanel({
     type: "error" | "success";
     text: string;
     forKey: string | null;
+    userId: string | null;
   } | null>(null);
 
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
@@ -50,7 +51,35 @@ export function PredictionsPanel({
   const targetKey = expectedOver
     ? `${activeCycle}:${expectedOver.innings}:${expectedOver.over}`
     : null;
-  const submittedForCurrent = targetKey ? submittedByKey[targetKey] : undefined;
+  const submittedForCurrent =
+    user && targetKey ? submittedByKey[`${user.id}:${targetKey}`] : undefined;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!user || user.role !== "fan") {
+      return;
+    }
+
+    const loadMine = async () => {
+      try {
+        const res = await api.getMyPredictions(matchId, activeCycle);
+        if (cancelled) return;
+        const restored: Record<string, PredictionRecord> = {};
+        for (const prediction of res.predictions) {
+          const key = `${prediction.userId}:${prediction.cycle}:${prediction.innings}:${prediction.over}`;
+          restored[key] = prediction;
+        }
+        setSubmittedByKey((prev) => ({ ...prev, ...restored }));
+      } catch {
+        // Keep panel usable even if restoration fails temporarily.
+      }
+    };
+    void loadMine();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [matchId, activeCycle, user]);
 
   useEffect(() => {
     let cancelled = false;
@@ -93,14 +122,28 @@ export function PredictionsPanel({
         bucket: selectedBucket,
       });
       const key = `${res.prediction.cycle}:${res.prediction.innings}:${res.prediction.over}`;
-      setSubmittedByKey((prev) => ({ ...prev, [key]: res.prediction }));
+      setSubmittedByKey((prev) => ({ ...prev, [`${res.prediction.userId}:${key}`]: res.prediction }));
       setFeedback({
         type: "success",
         text: `Locked in "${res.prediction.bucket}" for Innings ${res.prediction.innings}, Over ${res.prediction.over + 1}.`,
         forKey: key,
+        userId: res.prediction.userId,
       });
       setSelectedBucket(null);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        try {
+          const res = await api.getMyPredictions(matchId, activeCycle);
+          const restored: Record<string, PredictionRecord> = {};
+          for (const prediction of res.predictions) {
+            const key = `${prediction.userId}:${prediction.cycle}:${prediction.innings}:${prediction.over}`;
+            restored[key] = prediction;
+          }
+          setSubmittedByKey((prev) => ({ ...prev, ...restored }));
+        } catch {
+          // Fall through to showing the server conflict message.
+        }
+      }
       setFeedback({
         type: "error",
         text:
@@ -108,6 +151,7 @@ export function PredictionsPanel({
             ? err.message
             : "Could not submit prediction right now.",
         forKey: targetKey,
+        userId: user.id,
       });
     } finally {
       setSubmitting(false);
@@ -217,7 +261,9 @@ export function PredictionsPanel({
           </div>
         )}
 
-        {feedback && feedback.forKey === targetKey && (
+        {feedback &&
+          feedback.forKey === targetKey &&
+          feedback.userId === (user?.id ?? null) && (
           <div
             role={feedback.type === "error" ? "alert" : "status"}
             className={`kb-inset mt-3 flex items-start gap-2 px-3 py-2.5 text-xs ${

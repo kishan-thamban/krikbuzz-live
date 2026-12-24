@@ -59,6 +59,8 @@ export interface CommentaryWorkerOptions {
   batchSize?: number;
   retryBaseMs?: number;
   maxRetryBackoffMs?: number;
+  /** Optional idle guard; when returning false, ticks are skipped until resumed. */
+  shouldPoll?: () => boolean;
   onCommentarySaved?: (result: SaveCommentaryResult) => void;
   onError?: (error: unknown, ball?: BallEvent) => void;
 }
@@ -84,11 +86,13 @@ export class CommentaryWorker {
   private readonly batchSize: number;
   private readonly retryBaseMs: number;
   private readonly maxRetryBackoffMs: number;
+  private readonly shouldPoll?: () => boolean;
   private readonly onCommentarySaved?: (result: SaveCommentaryResult) => void;
   private readonly onError?: (error: unknown, ball?: BallEvent) => void;
 
   private readonly retryState = new Map<string, { failures: number; nextAt: number }>();
   private timer: NodeJS.Timeout | null = null;
+  private activeTick: Promise<CommentaryTickStats> | null = null;
   private running = false;
   private ticking = false;
 
@@ -99,6 +103,7 @@ export class CommentaryWorker {
     this.batchSize = options.batchSize ?? 5;
     this.retryBaseMs = options.retryBaseMs ?? 2000;
     this.maxRetryBackoffMs = options.maxRetryBackoffMs ?? 60_000;
+    this.shouldPoll = options.shouldPoll;
     this.onCommentarySaved = options.onCommentarySaved;
     this.onError = options.onError;
   }
@@ -181,23 +186,41 @@ export class CommentaryWorker {
     return stats;
   }
 
+  private runTick(): Promise<CommentaryTickStats> {
+    const promise = this.tick();
+    this.activeTick = promise;
+    void promise.finally(() => {
+      if (this.activeTick === promise) {
+        this.activeTick = null;
+      }
+    });
+    return promise;
+  }
+
   nudge(): void {
     if (!this.running || this.ticking) return;
-    void this.tick();
+    void this.runTick();
   }
 
   start(): void {
     if (this.running) return;
     this.running = true;
 
-    const scheduleNext = () => {
+    const runOrSkip = () => {
       if (!this.running) return;
-      this.timer = setTimeout(() => {
-        void this.tick().finally(scheduleNext);
-      }, this.pollIntervalMs);
+      if (this.shouldPoll && !this.shouldPoll()) {
+        scheduleNext();
+        return;
+      }
+      void this.runTick().finally(scheduleNext);
     };
 
-    void this.tick().finally(scheduleNext);
+    const scheduleNext = () => {
+      if (!this.running) return;
+      this.timer = setTimeout(runOrSkip, this.pollIntervalMs);
+    };
+
+    runOrSkip();
   }
 
   async stop(): Promise<void> {
@@ -205,6 +228,10 @@ export class CommentaryWorker {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.activeTick) {
+      await this.activeTick.catch(() => undefined);
+      this.activeTick = null;
     }
     this.retryState.clear();
   }

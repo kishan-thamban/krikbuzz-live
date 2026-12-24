@@ -3,6 +3,7 @@ import {
   DuplicatePredictionError,
   getMatchLeaderboard,
   InvalidPredictionOverError,
+  listUserMatchPredictions,
   MatchNotFoundError,
   PredictionLockedError,
   PredictionNotEligibleError,
@@ -84,6 +85,56 @@ export function createPredictionsRouter(deps: {
           next(new AppError(409, err.message, "DUPLICATE_PREDICTION"));
           return;
         }
+        next(err);
+      }
+    },
+  );
+
+  // Authenticated endpoint returning only the current user's own persisted
+  // predictions for a match/cycle (defaults to the active cycle).
+  router.get(
+    "/api/matches/:id/predictions/me",
+    requireAuth,
+    async (req, res, next) => {
+      try {
+        const matchId = parseMatchId(req.params["id"]);
+        const userId = req.user?.id;
+        if (!userId) {
+          next(new AppError(401, "Authentication required", "UNAUTHORIZED"));
+          return;
+        }
+
+        const rawCycle = req.query["cycle"];
+        const parsedQuery = leaderboardQuerySchema.safeParse(
+          rawCycle === undefined ? {} : { cycle: rawCycle },
+        );
+        if (!parsedQuery.success) {
+          const details = parsedQuery.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          }));
+          next(
+            new AppError(400, "Invalid query parameter 'cycle'", "VALIDATION_ERROR", details),
+          );
+          return;
+        }
+
+        const result = await listUserMatchPredictions(deps.prisma, {
+          matchId,
+          userId,
+          cycle: parsedQuery.data.cycle,
+        });
+        if (!result.exists) {
+          next(new AppError(404, "Match not found", "MATCH_NOT_FOUND"));
+          return;
+        }
+
+        res.status(200).json({
+          matchId,
+          cycle: result.cycle,
+          predictions: result.predictions,
+        });
+      } catch (err) {
         next(err);
       }
     },

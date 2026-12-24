@@ -62,6 +62,7 @@ export {
   DuplicatePredictionError,
   getMatchLeaderboard,
   InvalidPredictionOverError,
+  listUserMatchPredictions,
   PredictionLockedError,
   PredictionNotEligibleError,
   reconcileUnsettledOvers,

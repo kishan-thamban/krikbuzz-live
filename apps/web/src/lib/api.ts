@@ -1,6 +1,7 @@
 import type {
   AuthResponse,
   BallEvent,
+  CapabilitiesResponse,
   Innings,
   InningsScore,
   LoginRequest,
@@ -187,6 +188,10 @@ export const api = {
     );
   },
 
+  getCapabilities(): Promise<CapabilitiesResponse> {
+    return apiRequest<CapabilitiesResponse>("/api/capabilities");
+  },
+
   submitPrediction(
     matchId: string,
     body: PredictionRequest,
@@ -197,6 +202,18 @@ export const api = {
         method: "POST",
         body: JSON.stringify(body),
       },
+      { auth: true },
+    );
+  },
+
+  getMyPredictions(
+    matchId: string,
+    cycle?: number,
+  ): Promise<{ matchId: string; cycle: number; predictions: PredictionRecord[] }> {
+    const query = cycle !== undefined ? `?cycle=${cycle}` : "";
+    return apiRequest<{ matchId: string; cycle: number; predictions: PredictionRecord[] }>(
+      `/api/matches/${encodeURIComponent(matchId)}/predictions/me${query}`,
+      {},
       { auth: true },
     );
   },

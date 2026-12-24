@@ -47,6 +47,10 @@ export function preCheckChatMessage(text: string): ModerationDecision | null {
   return null;
 }
 
+function escapeMessageTags(input: string): string {
+  return input.replace(/<(\/?)(message)\b/gi, "&lt;$1$2");
+}
+
 /**
  * Real LLM-backed moderation adapter wired to the reusable `LlmClient`.
  * Parses responses strictly and fails closed on malformed JSON, errors, or timeouts.
@@ -67,7 +71,7 @@ export class LlmModerationProvider implements ModerationProvider {
       const result = await this.llm.complete({
         messages: [
           { role: "system", content: MODERATION_SYSTEM_PROMPT },
-          { role: "user", content: `<message>${text}</message>` },
+          { role: "user", content: `<message>${escapeMessageTags(text)}</message>` },
         ],
         maxTokens: 120,
         temperature: 0,

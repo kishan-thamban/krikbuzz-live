@@ -487,3 +487,37 @@ export async function getMatchLeaderboard(
     entries,
   };
 }
+
+/**
+ * Returns the authenticated user's own persisted predictions for a match and cycle
+ * (defaults to the match's current active cycle when `cycle` is omitted).
+ * Scoped strictly by `userId` so no user can ever read another user's predictions.
+ */
+export async function listUserMatchPredictions(
+  prisma: PrismaClient,
+  params: { matchId: string; userId: string; cycle?: number },
+): Promise<{ exists: boolean; cycle: number; predictions: PredictionView[] }> {
+  const match = await prisma.match.findUnique({
+    where: { id: params.matchId },
+    select: { id: true, cycle: true },
+  });
+  if (!match) {
+    return { exists: false, cycle: params.cycle ?? 0, predictions: [] };
+  }
+
+  const targetCycle = params.cycle ?? match.cycle;
+  const rows = await prisma.prediction.findMany({
+    where: {
+      matchId: params.matchId,
+      userId: params.userId,
+      cycle: targetCycle,
+    },
+    orderBy: [{ innings: "asc" }, { over: "asc" }],
+  });
+
+  return {
+    exists: true,
+    cycle: targetCycle,
+    predictions: rows.map(toPredictionView),
+  };
+}

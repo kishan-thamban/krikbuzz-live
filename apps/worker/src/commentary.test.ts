@@ -132,4 +132,112 @@ describe("asynchronous AI ball commentary worker", () => {
     expect(t4.inspected).toBe(0);
     expect(captured.length).toBe(callsBefore);
   });
+
+  it("scopes commentary generation to the active cycle and honors shouldPoll idle gating", async () => {
+    // Insert a ball in cycle 1, then advance the match to cycle 2 and add a cycle 2 ball.
+    const cycle1Ball = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.2,
+    });
+    await prisma.match.update({ where: { id: "demo" }, data: { cycle: 2 } });
+    const cycle2Ball = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.65,
+    });
+
+    let llmCalls = 0;
+    const llm: LlmClient = {
+      name: "fake-llm",
+      model: "fake-model",
+      async complete() {
+        llmCalls += 1;
+        return { text: "Clean strike into the gap.", model: "fake-model" };
+      },
+    };
+
+    const worker = new CommentaryWorker({
+      prisma,
+      llm,
+      pollIntervalMs: 20,
+      shouldPoll: () => false,
+    });
+
+    // Only active-cycle ball (cycle 2) should be processed; cycle 1 ball is skipped
+    const tickRes = await worker.tick(1000);
+    expect(tickRes.inspected).toBe(1);
+    expect(tickRes.generated).toBe(1);
+    expect(llmCalls).toBe(1);
+
+    const [savedC1, savedC2] = await Promise.all([
+      prisma.ball.findUnique({ where: { id: cycle1Ball.ball.id } }),
+      prisma.ball.findUnique({ where: { id: cycle2Ball.ball.id } }),
+    ]);
+    expect(savedC1?.commentary).toBeNull();
+    expect(savedC2?.commentary).toBe("Clean strike into the gap.");
+
+    // Subsequent tick finds no more active-cycle balls needing commentary
+    const nextTick = await worker.tick(2000);
+    expect(nextTick.inspected).toBe(0);
+    expect(llmCalls).toBe(1);
+
+    // Add another cycle 2 ball; when shouldPoll returns false, background timer does not run tick()
+    const cycle2Ball2 = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.5,
+    });
+    worker.start();
+    await new Promise((r) => setTimeout(r, 80));
+    await worker.stop();
+    expect(llmCalls).toBe(1);
+    expect(
+      (await prisma.ball.findUnique({ where: { id: cycle2Ball2.ball.id } }))?.commentary,
+    ).toBeNull();
+  });
+
+  it("awaits an in-flight tick cleanly when stop() is called", async () => {
+    await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.65,
+    });
+
+    let finishLlm: (() => void) | null = null;
+    let savedBeforeStopResolved = false;
+
+    const worker = new CommentaryWorker({
+      prisma,
+      llm: {
+        name: "slow-llm",
+        model: "slow-model",
+        complete: () =>
+          new Promise((resolve) => {
+            finishLlm = () => resolve({ text: "Waited for shutdown.", model: "slow-model" });
+          }),
+      },
+      onCommentarySaved: () => {
+        savedBeforeStopResolved = true;
+      },
+    });
+
+    worker.start();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(finishLlm).not.toBeNull();
+
+    let stopResolved = false;
+    const stopPromise = worker.stop().then(() => {
+      stopResolved = true;
+    });
+
+    // stop() must remain pending until the active tick finishes
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopResolved).toBe(false);
+
+    finishLlm!();
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+    expect(savedBeforeStopResolved).toBe(true);
+  });
 });

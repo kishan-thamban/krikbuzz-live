@@ -29,6 +29,9 @@ function main(): void {
     prisma,
     redis,
     llmClient,
+    commentaryEnabled: Boolean(
+      (workerEnv ? workerEnv.commentary.enabled : env.commentaryEnabled) && llmClient,
+    ),
     ...(env.embedWorker
       ? {
           onMatchActivity: () => workerRuntime?.notifyActivity(),

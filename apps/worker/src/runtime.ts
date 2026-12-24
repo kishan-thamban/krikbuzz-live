@@ -147,6 +147,7 @@ export function startWorkerRuntime(
         pollIntervalMs: env.commentary.pollIntervalMs,
         batchSize: env.commentary.batchSize,
         retryBaseMs: env.commentary.retryBaseMs,
+        shouldPoll: () => !isIdle(),
         onCommentarySaved: (saved) => {
           console.log(
             `[commentary] saved match=${saved.matchId} seq=${saved.seq}`,
@@ -293,6 +294,7 @@ export function startWorkerRuntime(
     simulator.notifyActivity();
     if (wasPaused) {
       relay.nudge();
+      commentaryWorker?.nudge();
       void runReconciliation(true);
     }
   };

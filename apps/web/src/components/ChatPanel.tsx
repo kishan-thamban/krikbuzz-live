@@ -8,10 +8,12 @@ export function ChatPanel({
   matchId,
   messages,
   onMessageAccepted,
+  moderationConfigured,
 }: {
   matchId: string;
   messages: readonly ChatMessageRecord[];
   onMessageAccepted?: (message: ChatMessageRecord) => void;
+  moderationConfigured?: boolean;
 }) {
   const { user, openAuthModal } = useAuthStore();
   const [text, setText] = useState("");
@@ -22,6 +24,8 @@ export function ChatPanel({
     message: string;
   } | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  const unavailable = moderationPaused || moderationConfigured === false;
 
   useEffect(() => {
     const prefersReducedMotion =
@@ -115,14 +119,14 @@ export function ChatPanel({
       {/* Honest moderation policy strip */}
       <div
         className={`flex items-start gap-2 border-b border-border-subtle px-4 py-2 text-[11px] leading-snug ${
-          moderationPaused
+          unavailable
             ? "bg-warning-soft/60 text-[#efd08e]"
             : "bg-canvas-subtle/35 text-text-muted"
         }`}
       >
         <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>
-          {moderationPaused
+          {unavailable
             ? "Sending is paused until server moderation is configured."
             : "Fail-closed chat: messages require server moderation before posting."}
         </span>
@@ -228,17 +232,22 @@ export function ChatPanel({
               id="chat-input"
               type="text"
               maxLength={500}
+              disabled={moderationConfigured === false}
               value={text}
               onChange={(e) => {
                 setText(e.target.value);
                 if (moderationPaused) setModerationPaused(false);
               }}
-              placeholder="Cheer, react, discuss…"
-              className="kb-input min-h-[42px] flex-1 py-0 text-xs"
+              placeholder={
+                unavailable
+                  ? "Chat paused until moderation is configured"
+                  : "Cheer, react, discuss…"
+              }
+              className="kb-input min-h-[42px] flex-1 py-0 text-xs disabled:cursor-not-allowed disabled:opacity-60"
             />
             <button
               type="submit"
-              disabled={sending || moderationPaused || text.trim().length === 0}
+              disabled={sending || unavailable || text.trim().length === 0}
               aria-label="Send chat message"
               className="kb-btn kb-btn-primary h-[42px] w-[42px] shrink-0 px-0"
             >

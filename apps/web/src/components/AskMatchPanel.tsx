@@ -16,12 +16,20 @@ interface QaItem {
   answer: string;
 }
 
-export function AskMatchPanel({ matchId }: { matchId: string }) {
+export function AskMatchPanel({
+  matchId,
+  providerConfigured,
+}: {
+  matchId: string;
+  providerConfigured?: boolean;
+}) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [providerUnavailable, setProviderUnavailable] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<QaItem[]>([]);
+
+  const unavailable = providerUnavailable || providerConfigured === false;
 
   async function submitQuestion(rawQuestion: string) {
     setError(null);
@@ -77,21 +85,21 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
           Ask the Match
         </div>
         <span className="kb-badge kb-badge-neutral px-2 py-0.5">
-          {providerUnavailable ? "Unavailable" : "AI Provider"}
+          {unavailable ? "Unavailable" : "AI Provider"}
         </span>
       </div>
 
       {/* Honest provider requirement strip */}
       <div
         className={`flex items-start gap-2 border-b border-border-subtle px-4 py-2 text-[11px] leading-snug ${
-          providerUnavailable
+          unavailable
             ? "bg-warning-soft/60 text-[#efd08e]"
             : "bg-canvas-subtle/35 text-text-muted"
         }`}
       >
         <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>
-          {providerUnavailable
+          {unavailable
             ? "No LLM provider is configured on the server."
             : "Requires a configured AI provider. Grounded in persisted match data."}
         </span>
@@ -103,9 +111,9 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
             <button
               key={q}
               type="button"
-              disabled={loading}
+              disabled={loading || unavailable}
               onClick={() => void submitQuestion(q)}
-              className="inline-flex min-h-[40px] items-center rounded-full border border-border-subtle bg-canvas-subtle px-3.5 text-xs font-medium text-text-secondary transition hover:border-border-strong hover:text-text-primary disabled:opacity-50 sm:min-h-[36px] sm:text-[11px]"
+              className="inline-flex min-h-[40px] items-center rounded-full border border-border-subtle bg-canvas-subtle px-3.5 text-xs font-medium text-text-secondary transition hover:border-border-strong hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[36px] sm:text-[11px]"
             >
               {q}
             </button>
@@ -120,14 +128,19 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
             id="ask-input"
             type="text"
             maxLength={500}
+            disabled={unavailable}
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Ask about score, batters, bowlers…"
-            className="kb-input min-h-[42px] flex-1 py-0 text-xs"
+            placeholder={
+              unavailable
+                ? "Unavailable until an AI provider is configured"
+                : "Ask about score, batters, bowlers…"
+            }
+            className="kb-input min-h-[42px] flex-1 py-0 text-xs disabled:cursor-not-allowed disabled:opacity-60"
           />
           <button
             type="submit"
-            disabled={loading || question.trim().length === 0}
+            disabled={loading || unavailable || question.trim().length === 0}
             aria-label="Ask the match"
             className="kb-btn kb-btn-primary h-[42px] w-[42px] shrink-0 px-0"
           >

@@ -6,6 +6,7 @@ import { ApiError, api, type MatchScoreboardView } from "../lib/api.ts";
 import { useAuthStore } from "../store/authStore.ts";
 import { HomePage } from "../pages/HomePage.tsx";
 import { AuthModal } from "../components/AuthModal.tsx";
+import { BallFeed } from "../components/BallFeed.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
 import { ChatPanel } from "../components/ChatPanel.tsx";
 import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
@@ -454,6 +455,11 @@ describe("PredictionsPanel", () => {
         user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
       });
     });
+    vi.spyOn(api, "getMyPredictions").mockResolvedValue({
+      matchId: "demo",
+      cycle: 1,
+      predictions: [],
+    });
     vi.spyOn(api, "getLeaderboard").mockResolvedValue({
       matchId: "demo",
       cycle: null,
@@ -500,6 +506,15 @@ describe("PredictionsPanel", () => {
       bucket: "6-10",
     });
 
+    // Switching users or logging out must clear the previous user's confirmation feedback banner
+    act(() => {
+      useAuthStore.setState({
+        token: "jwt-other-fan",
+        user: { id: "u2", email: "arjun@example.com", name: "Arjun", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
+      });
+    });
+    expect(screen.queryByText(/Locked in "6-10"/i)).not.toBeInTheDocument();
+
     rerender(
       <PredictionsPanel
         matchId="demo"
@@ -509,6 +524,73 @@ describe("PredictionsPanel", () => {
       />,
     );
     expect(screen.getByText(/Predictions are locked right now/i)).toBeInTheDocument();
+  });
+
+  it("restores persisted prediction confirmation after remount and clears on logout", async () => {
+    act(() => {
+      useAuthStore.setState({
+        token: "jwt-fan",
+        user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
+      });
+    });
+    vi.spyOn(api, "getLeaderboard").mockResolvedValue({
+      matchId: "demo",
+      cycle: null,
+      leaderboard: [],
+    });
+    const myPredSpy = vi.spyOn(api, "getMyPredictions").mockResolvedValue({
+      matchId: "demo",
+      cycle: 1,
+      predictions: [
+        {
+          id: "p-persisted",
+          userId: "u1",
+          matchId: "demo",
+          cycle: 1,
+          innings: 1,
+          over: 2,
+          bucket: "11+",
+          points: 0,
+          settledAt: null,
+          actualRuns: null,
+          actualBucket: null,
+          createdAt: "2026-12-23T05:00:00.000Z",
+        },
+      ],
+    });
+
+    const { unmount } = render(
+      <PredictionsPanel
+        matchId="demo"
+        activeCycle={1}
+        expectedOver={{ innings: 1, over: 2 }}
+        leaderboardVersion={0}
+      />,
+    );
+
+    expect(await screen.findByText(/You predicted/i)).toBeInTheDocument();
+    expect(screen.getByText("11+")).toBeInTheDocument();
+    expect(myPredSpy).toHaveBeenCalledWith("demo", 1);
+
+    // Remount simulates browser refresh -> confirmation restored from backend
+    unmount();
+    render(
+      <PredictionsPanel
+        matchId="demo"
+        activeCycle={1}
+        expectedOver={{ innings: 1, over: 2 }}
+        leaderboardVersion={0}
+      />,
+    );
+    expect(await screen.findByText(/You predicted/i)).toBeInTheDocument();
+
+    // Logout clears persisted prediction confirmation
+    act(() => {
+      useAuthStore.setState({ token: null, user: null });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(/You predicted/i)).not.toBeInTheDocument();
+    });
   });
 });
 
@@ -594,6 +676,37 @@ describe("AskMatchPanel", () => {
       await screen.findByText(/currently unavailable because no AI provider is configured/i),
     ).toBeInTheDocument();
   });
+
+  it("honestly disables Chat, Ask Match, and AI commentary when server capabilities are off", () => {
+    act(() => {
+      useAuthStore.setState({
+        token: "jwt-fan",
+        user: { id: "u1", email: "priya@example.com", name: "Priya", role: "fan", createdAt: "2026-12-23T04:00:00.000Z" },
+      });
+    });
+    const chatSpy = vi.spyOn(api, "sendChatMessage");
+    const askSpy = vi.spyOn(api, "askMatch");
+
+    render(
+      <>
+        <ChatPanel matchId="demo" messages={[]} moderationConfigured={false} />
+        <AskMatchPanel matchId="demo" providerConfigured={false} />
+        <BallFeed balls={sampleBalls} loading={false} commentaryEnabled={false} />
+      </>,
+    );
+
+    expect(screen.getByText(/Sending is paused until server moderation is configured/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Chat message")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Send chat message/i })).toBeDisabled();
+
+    expect(screen.getByText(/No LLM provider is configured on the server/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Ask a question about this match")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Who is the top scorer?" })).toBeDisabled();
+
+    expect(screen.getByText(/AI commentary off/i)).toBeInTheDocument();
+    expect(chatSpy).not.toHaveBeenCalled();
+    expect(askSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("MatchPage via App", () => {
@@ -612,6 +725,11 @@ describe("MatchPage via App", () => {
           createdAt: "2026-12-23T05:00:01.000Z",
         },
       ],
+    });
+    vi.spyOn(api, "getCapabilities").mockResolvedValue({
+      chatModeration: false,
+      askMatch: false,
+      commentary: false,
     });
     vi.spyOn(api, "getLeaderboard").mockResolvedValue({
       matchId: "demo",

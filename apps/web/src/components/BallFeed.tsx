@@ -65,9 +65,11 @@ function formatDismissalLabel(ball: BallEvent): string {
 export function BallFeed({
   balls,
   loading,
+  commentaryEnabled,
 }: {
   balls: readonly BallEvent[];
   loading: boolean;
+  commentaryEnabled?: boolean;
 }) {
   if (loading) {
     return (
@@ -97,10 +99,17 @@ export function BallFeed({
 
   return (
     <section aria-label="Ball-by-ball commentary" className="space-y-3">
-      <div className="flex items-center justify-between gap-2 px-0.5">
-        <h2 className="text-xs font-semibold uppercase tracking-[0.08em] text-text-secondary">
-          Ball-by-Ball
-        </h2>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+        <div className="flex items-center gap-2">
+          <h2 className="text-xs font-semibold uppercase tracking-[0.08em] text-text-secondary">
+            Ball-by-Ball
+          </h2>
+          {commentaryEnabled === false && (
+            <span className="kb-badge kb-badge-neutral px-2 py-0.5 text-[10px]">
+              AI commentary off
+            </span>
+          )}
+        </div>
         <span className="font-mono text-[11px] text-text-muted tabular-nums">
           {balls.length} {balls.length === 1 ? "delivery" : "deliveries"}
         </span>

@@ -28,6 +28,10 @@ export interface AskMatchOptions {
   timeoutMs?: number;
 }
 
+function escapePromptTags(input: string): string {
+  return input.replace(/<(\/?)(question|match_facts|message)\b/gi, "&lt;$1$2");
+}
+
 /**
  * Grounded Ask the Match service.
  * Builds pre-calculated facts straight from PostgreSQL (`buildAskMatchContext`)
@@ -44,12 +48,16 @@ export class AskMatchService {
     this.timeoutMs = options.timeoutMs ?? 5000;
   }
 
+  public isConfigured(): boolean {
+    return this.llm !== null;
+  }
+
   public buildPrompt(context: AskMatchContext, question: string) {
     return [
       { role: "system" as const, content: ASK_SYSTEM_PROMPT },
       {
         role: "user" as const,
-        content: `<match_facts>${JSON.stringify(context)}</match_facts>\n<question>${question}</question>`,
+        content: `<match_facts>${JSON.stringify(context)}</match_facts>\n<question>${escapePromptTags(question)}</question>`,
       },
     ];
   }

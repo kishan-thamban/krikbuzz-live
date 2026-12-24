@@ -29,6 +29,7 @@ export interface AppDependencies {
   moderationProvider?: ModerationProvider;
   askService?: AskMatchService;
   getWorkerStatus?: () => HealthWorkerStatus;
+  commentaryEnabled?: boolean;
   /** Invoked on match API traffic (NOT health checks) to resume an idle-paused simulator. */
   onMatchActivity?: () => void;
 }
@@ -87,6 +88,16 @@ export function createApp(deps: AppDependencies): Express {
       llm: llmClient,
       timeoutMs: deps.env.llm?.timeoutMs ?? 5000,
     });
+
+  // Lightweight, secret-free capability flags so clients can honestly show
+  // unconfigured/unavailable AI features upfront without waiting for a 503.
+  app.get("/api/capabilities", (_req, res) => {
+    res.status(200).json({
+      chatModeration: moderationProvider.name !== "unconfigured",
+      askMatch: askService.isConfigured(),
+      commentary: Boolean(deps.commentaryEnabled),
+    });
+  });
 
   if (deps.onMatchActivity) {
     app.use("/api/matches", (req, _res, next) => {
