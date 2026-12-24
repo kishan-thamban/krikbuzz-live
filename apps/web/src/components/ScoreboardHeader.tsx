@@ -320,10 +320,18 @@ export function ScoreboardHeader({
               Waiting for first delivery…
             </span>
           ) : (
-            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-0.5 py-0.5">
-              {recentBalls.map((ball) => (
-                <BallBadge key={ball.seq} ball={ball} size="sm" />
-              ))}
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 px-0.5 py-0.5">
+              {recentBalls.map((ball, index) => {
+                const isDesktopOnly = index < recentBalls.length - 6;
+                return (
+                  <span
+                    key={ball.seq}
+                    className={isDesktopOnly ? "hidden sm:inline-flex" : "inline-flex"}
+                  >
+                    <BallBadge ball={ball} size="sm" />
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>

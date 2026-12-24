@@ -8,6 +8,7 @@ import { HomePage } from "../pages/HomePage.tsx";
 import { AuthModal } from "../components/AuthModal.tsx";
 import { BallFeed } from "../components/BallFeed.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
+import { ScoreboardHeader } from "../components/ScoreboardHeader.tsx";
 import { ChatPanel } from "../components/ChatPanel.tsx";
 import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
 import { App } from "../App.tsx";
@@ -743,5 +744,75 @@ describe("MatchPage via App", () => {
     expect(screen.getByText(/Launched straight over long-on for six!/i)).toBeInTheDocument();
     expect(screen.getByText(/Persisted chat survives refresh!/i)).toBeInTheDocument();
     expect(screen.getByRole("status")).toBeInTheDocument();
+  });
+
+  it("shows most recent 6 deliveries on narrow screens and all 8 chronologically on wider screens without clipping", () => {
+    const eightBalls: BallEvent[] = Array.from({ length: 8 }, (_, idx) => ({
+      ...sampleBalls[0]!,
+      id: `rb-${idx + 1}`,
+      seq: idx + 1,
+      ball: idx + 1,
+      runs: idx % 5,
+      totalRuns: idx % 5,
+      commentary: null,
+      commentaryAt: null,
+    }));
+
+    const { unmount } = render(
+      <ScoreboardHeader
+        match={sampleMatch}
+        state={{
+          cycle: 1,
+          status: "live",
+          innings: 1,
+          over: 1,
+          nextBallPosition: 3,
+          legalBallsInOver: 2,
+          target: null,
+          battingTeam: sampleMatch.teamA,
+          bowlingTeam: sampleMatch.teamB,
+          striker: sampleMatch.striker,
+          nonStriker: sampleMatch.nonStriker,
+          bowler: sampleMatch.bowler,
+          innings1: sampleMatch.innings1,
+          innings2: sampleMatch.innings2,
+          isCycleComplete: false,
+          shouldStartNewCycle: false,
+        }}
+        activeCycle={1}
+        recentBalls={eightBalls}
+        wsStatus="connected"
+        firstInningsBattingTeam={sampleMatch.teamA}
+      />,
+    );
+
+    const recentLabel = screen.getByText("Recent");
+    const ribbon = recentLabel.nextElementSibling as HTMLElement;
+    expect(ribbon.className).toContain("flex-wrap");
+    expect(ribbon.className).not.toContain("overflow-x-auto");
+    expect(ribbon.className).not.toContain("no-scrollbar");
+
+    const wrappers = Array.from(ribbon.children) as HTMLElement[];
+    expect(wrappers).toHaveLength(8);
+    expect(wrappers[0]!.className).toContain("hidden");
+    expect(wrappers[0]!.className).toContain("sm:inline-flex");
+    expect(wrappers[1]!.className).toContain("hidden");
+    expect(wrappers[1]!.className).toContain("sm:inline-flex");
+    for (let i = 2; i < 8; i++) {
+      expect(wrappers[i]!.className).not.toContain("hidden");
+    }
+
+    // Chronological order preserved (oldest to newest: 0, 1, 2, 3, 4, 0, 1, 2)
+    expect(wrappers.map((w) => w.textContent)).toEqual([
+      "•",
+      "1",
+      "2",
+      "3",
+      "4",
+      "•",
+      "1",
+      "2",
+    ]);
+    unmount();
   });
 });
