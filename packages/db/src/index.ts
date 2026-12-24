@@ -1,4 +1,4 @@
-export { createPrismaClient } from "./client.js";
+export { createPrismaClient, DEFAULT_PG_POOL_OPTIONS } from "./client.js";
 export {
   advanceMatchNextSeq,
   lockMatchRow,

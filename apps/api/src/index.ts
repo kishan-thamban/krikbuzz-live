@@ -2,7 +2,7 @@
 import { startWorkerRuntime, type WorkerRuntime } from "@krikbuzz/worker";
 import { loadWorkerEnv } from "@krikbuzz/worker/env";
 import { loadEnv } from "./lib/env.js";
-import { createServiceLifecycle } from "./lib/lifecycle.js";
+import { createServiceLifecycle, createShutdownSignalHandler } from "./lib/lifecycle.js";
 import { createPrismaClient } from "./lib/prisma.js";
 import { createRedisClient } from "./lib/redis.js";
 import { createApp } from "./app.js";
@@ -125,11 +125,27 @@ function main(): void {
     { name: "prisma", run: () => prisma.$disconnect() },
   ]);
 
-  const handleSignal = (signal: string): void => {
-    void lifecycle.shutdown(signal).finally(() => {
-      process.exit(process.exitCode ?? 0);
-    });
-  };
+  const handleSignal = createShutdownSignalHandler({
+    lifecycle,
+    timeoutMs: 8_000,
+    onTimeout: () => {
+      process.exit(1);
+    },
+  });
+
+  process.on("unhandledRejection", (reason: unknown) => {
+    const context =
+      reason instanceof Error
+        ? { name: reason.name, message: reason.message.slice(0, 500) }
+        : { message: String(reason).slice(0, 500) };
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "unhandled_rejection",
+        ...context,
+      }),
+    );
+  });
 
   process.on("SIGINT", () => handleSignal("SIGINT"));
   process.on("SIGTERM", () => handleSignal("SIGTERM"));

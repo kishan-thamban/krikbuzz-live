@@ -24,28 +24,43 @@ export interface HealthWorkerStatus {
 }
 
 export function createHealthRouter(deps: {
-  prisma: Pick<PrismaClient, "$queryRaw">;
+  prisma: Pick<PrismaClient, "$queryRaw" | "outboxEvent">;
   redis: Pick<Redis, "ping">;
   getWorkerStatus?: () => HealthWorkerStatus;
 }): ExpressRouter {
   const router = Router();
 
   // Liveness endpoint: confirms the API process is running without failing
-  // on transient downstream dependency blips.
+  // on transient downstream dependency blips or waking an idle simulator.
   router.get("/api/health", (_req, res) => {
     res.status(200).json({ status: "ok" });
   });
 
-  // Readiness/details endpoint: checks PostgreSQL, Redis, and optional embedded worker.
+  // Readiness/details endpoint: checks PostgreSQL, Redis, failed outbox count,
+  // and embedded worker health when configured.
   router.get("/api/health/details", async (_req, res) => {
     let database: "connected" | "disconnected" = "disconnected";
     let redis: "connected" | "disconnected" = "disconnected";
+    let failedOutboxCount: number | null = null;
+    let outboxCheckOk = false;
 
     try {
       await deps.prisma.$queryRaw`SELECT 1`;
       database = "connected";
     } catch {
       database = "disconnected";
+    }
+
+    if (database === "connected") {
+      try {
+        failedOutboxCount = await deps.prisma.outboxEvent.count({
+          where: { status: "FAILED" },
+        });
+        outboxCheckOk = true;
+      } catch {
+        failedOutboxCount = null;
+        outboxCheckOk = false;
+      }
     }
 
     try {
@@ -56,11 +71,18 @@ export function createHealthRouter(deps: {
     }
 
     const worker = deps.getWorkerStatus?.();
-    const healthy = database === "connected" && redis === "connected";
+    const workerHealthy = worker ? worker.running === true : true;
+    const healthy =
+      database === "connected" &&
+      redis === "connected" &&
+      outboxCheckOk &&
+      workerHealthy;
+
     res.status(healthy ? 200 : 503).json({
       status: healthy ? "ok" : "error",
       database,
       redis,
+      failedOutboxCount,
       ...(worker ? { worker } : {}),
     });
   });

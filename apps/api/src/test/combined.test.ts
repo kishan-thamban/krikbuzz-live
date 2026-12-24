@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import { createApp } from "../app.js";
 import { loadEnv } from "../lib/env.js";
-import { createServiceLifecycle } from "../lib/lifecycle.js";
+import { createServiceLifecycle, createShutdownSignalHandler } from "../lib/lifecycle.js";
 import type { HealthWorkerStatus } from "../routes/health.js";
 import { createTestContext } from "./clients.js";
 
@@ -122,5 +122,50 @@ describe("combined free-tier API + worker mode", () => {
     expect(order).toEqual(["worker", "wsHub", "redis", "prisma"]);
     expect(logs.some((e) => e["event"] === "shutdown_step_failed" && e["step"] === "worker")).toBe(true);
     expect(logs.some((e) => e["event"] === "shutdown_completed")).toBe(true);
+  });
+
+  it("triggers shutdown timeout fuse when hung and clears it cleanly on normal completion", async () => {
+    vi.useFakeTimers();
+    try {
+      // Case 1: Normal completion clears fuse and never invokes onTimeout
+      const normalShutdown = vi.fn().mockResolvedValue(undefined);
+      const normalTimeout = vi.fn();
+      const normalHandler = createShutdownSignalHandler({
+        lifecycle: { shutdown: normalShutdown, isShuttingDown: () => false },
+        timeoutMs: 8_000,
+        onTimeout: normalTimeout,
+        onLog: vi.fn(),
+      });
+
+      normalHandler("SIGTERM");
+      normalHandler("SIGINT"); // duplicate signal ignored
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(normalShutdown).toHaveBeenCalledTimes(1);
+      expect(normalTimeout).not.toHaveBeenCalled();
+
+      // Case 2: Hung shutdown triggers timeout fuse exactly once after 8s
+      const hungShutdown = vi.fn(() => new Promise<void>(() => undefined));
+      const hungTimeout = vi.fn();
+      const logs: Record<string, unknown>[] = [];
+      const hungHandler = createShutdownSignalHandler({
+        lifecycle: { shutdown: hungShutdown, isShuttingDown: () => true },
+        timeoutMs: 8_000,
+        onTimeout: hungTimeout,
+        onLog: (entry) => logs.push(entry),
+      });
+
+      hungHandler("SIGTERM");
+      hungHandler("SIGTERM"); // duplicate ignored
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(hungTimeout).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(hungShutdown).toHaveBeenCalledTimes(1);
+      expect(hungTimeout).toHaveBeenCalledWith("SIGTERM");
+      expect(logs.some((e) => e["event"] === "shutdown_timeout_exceeded")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

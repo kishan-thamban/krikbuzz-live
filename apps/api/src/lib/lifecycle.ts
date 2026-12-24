@@ -50,3 +50,46 @@ export function createServiceLifecycle(
     isShuttingDown: () => shuttingDown,
   };
 }
+
+/**
+ * Creates a signal handler that triggers `lifecycle.shutdown()` once and arms
+ * a bounded timeout fuse (`unref()`'d and cleared on completion) so a hung
+ * shutdown step cannot stall past the host's SIGTERM grace period, while normal
+ * shutdown completes without force-exiting.
+ */
+export function createShutdownSignalHandler(options: {
+  lifecycle: ServiceLifecycle;
+  timeoutMs?: number;
+  onTimeout: (signal: string) => void;
+  onLog?: (entry: Record<string, unknown>) => void;
+}): (signal: string) => void {
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const log =
+    options.onLog ?? ((entry) => console.error(JSON.stringify(entry)));
+  let triggered = false;
+  let fuseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  return (signal: string): void => {
+    if (triggered) return;
+    triggered = true;
+
+    fuseTimer = setTimeout(() => {
+      fuseTimer = null;
+      log({
+        level: "error",
+        event: "shutdown_timeout_exceeded",
+        signal,
+        timeoutMs,
+      });
+      options.onTimeout(signal);
+    }, timeoutMs);
+    fuseTimer.unref?.();
+
+    void options.lifecycle.shutdown(signal).finally(() => {
+      if (fuseTimer !== null) {
+        clearTimeout(fuseTimer);
+        fuseTimer = null;
+      }
+    });
+  };
+}
