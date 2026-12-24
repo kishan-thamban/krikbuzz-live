@@ -12,11 +12,11 @@ export function BallBadge({
   const dims =
     size === "sm"
       ? "h-7 min-w-[28px] px-1.5 text-[11px]"
-      : "h-8 min-w-[32px] px-2 text-xs";
+      : "h-8 min-w-[34px] px-2 text-xs";
 
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center rounded-md font-mono font-bold tabular-nums ${dims} ${tone}`}
+      className={`inline-flex shrink-0 items-center justify-center rounded-lg font-mono font-bold tabular-nums ${dims} ${tone}`}
       title={srLabel}
       aria-label={srLabel}
     >

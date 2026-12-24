@@ -19,6 +19,7 @@ interface QaItem {
 export function AskMatchPanel({ matchId }: { matchId: string }) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
+  const [providerUnavailable, setProviderUnavailable] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<QaItem[]>([]);
 
@@ -33,6 +34,7 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
     setLoading(true);
     try {
       const res = await api.askMatch(matchId, parsed.data.question);
+      setProviderUnavailable(false);
       setHistory((prev) => [
         { id: Date.now(), question: parsed.data.question, answer: res.answer },
         ...prev,
@@ -41,7 +43,10 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 503) {
-          setError("Ask the Match is currently unavailable because no AI provider is configured.");
+          setProviderUnavailable(true);
+          setError(
+            "Ask the Match is currently unavailable because no AI provider is configured.",
+          );
         } else if (err.status === 429) {
           setError(
             err.retryAfterSeconds
@@ -65,16 +70,34 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
   }
 
   return (
-    <div className="flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-[#111720]">
-      <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
-        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-300">
-          <Sparkles className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+    <div className="kb-card flex min-h-[360px] flex-col overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-canvas-subtle/60 px-4 py-3">
+        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.06em] text-text-primary">
+          <Sparkles className="h-3.5 w-3.5 text-ai" aria-hidden="true" />
           Ask the Match
         </div>
-        <span className="text-[11px] text-slate-500">Grounded in match data</span>
+        <span className="kb-badge kb-badge-neutral px-2 py-0.5">
+          {providerUnavailable ? "Unavailable" : "AI Provider"}
+        </span>
       </div>
 
-      <div className="space-y-3 p-3.5">
+      {/* Honest provider requirement strip */}
+      <div
+        className={`flex items-start gap-2 border-b border-border-subtle px-4 py-2 text-[11px] leading-snug ${
+          providerUnavailable
+            ? "bg-warning-soft/60 text-[#efd08e]"
+            : "bg-canvas-subtle/35 text-text-muted"
+        }`}
+      >
+        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span>
+          {providerUnavailable
+            ? "No LLM provider is configured on the server."
+            : "Requires a configured AI provider. Grounded in persisted match data."}
+        </span>
+      </div>
+
+      <div className="flex flex-1 flex-col gap-3.5 p-4">
         <div className="flex flex-wrap gap-1.5">
           {SUGGESTED_QUESTIONS.map((q) => (
             <button
@@ -82,7 +105,7 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
               type="button"
               disabled={loading}
               onClick={() => void submitQuestion(q)}
-              className="rounded-full border border-white/[0.09] bg-[#0A0E13] px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-sky-400/50 hover:text-sky-200 disabled:opacity-50"
+              className="inline-flex min-h-[40px] items-center rounded-full border border-border-subtle bg-canvas-subtle px-3.5 text-xs font-medium text-text-secondary transition hover:border-border-strong hover:text-text-primary disabled:opacity-50 sm:min-h-[36px] sm:text-[11px]"
             >
               {q}
             </button>
@@ -100,13 +123,13 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             placeholder="Ask about score, batters, bowlers…"
-            className="h-10 flex-1 rounded-lg border border-white/[0.1] bg-[#0A0E13] px-3 text-xs text-white placeholder-slate-500 focus:border-sky-400"
+            className="kb-input min-h-[42px] flex-1 py-0 text-xs"
           />
           <button
             type="submit"
             disabled={loading || question.trim().length === 0}
             aria-label="Ask the match"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-sky-500 text-[#041C2B] transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-45"
+            className="kb-btn kb-btn-primary h-[42px] w-[42px] shrink-0 px-0"
           >
             {loading ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -119,26 +142,30 @@ export function AskMatchPanel({ matchId }: { matchId: string }) {
         {error && (
           <div
             role="alert"
-            className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+            className="kb-inset flex items-start gap-2 border-warning/35 bg-warning-soft px-3 py-2.5 text-xs leading-snug text-[#efd08e]"
           >
-            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
 
-        <div className="feed-scroll max-h-[280px] space-y-2.5 overflow-y-auto">
+        <div className="feed-scroll max-h-[280px] flex-1 space-y-2.5 overflow-y-auto">
           {history.length === 0 ? (
-            <p className="py-4 text-center text-xs text-slate-500">
-              Ask any question grounded in persisted match statistics.
-            </p>
+            <div className="kb-inset border-dashed border-border-strong bg-canvas-subtle/40 px-4 py-6 text-center">
+              <p className="text-xs font-medium text-text-secondary">
+                No questions answered yet
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-text-muted">
+                When an LLM provider is configured, answers are grounded strictly in live match data.
+              </p>
+            </div>
           ) : (
             history.map((item) => (
-              <div
-                key={item.id}
-                className="animate-ball-enter rounded-lg border border-white/[0.06] bg-[#0A0E13]/80 p-3 text-xs"
-              >
-                <p className="font-semibold text-slate-300">{item.question}</p>
-                <p className="mt-1.5 leading-relaxed text-sky-100">{item.answer}</p>
+              <div key={item.id} className="kb-inset animate-ball-enter p-3 text-xs">
+                <p className="font-semibold text-text-primary">{item.question}</p>
+                <p className="mt-1.5 leading-relaxed text-text-secondary">
+                  {item.answer}
+                </p>
               </div>
             ))
           )}

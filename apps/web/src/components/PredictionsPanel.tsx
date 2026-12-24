@@ -9,6 +9,19 @@ import {
 } from "../lib/api.ts";
 import { useAuthStore } from "../store/authStore.ts";
 
+function getRankBadgeClass(rank: number): string {
+  if (rank === 1) {
+    return "border-warning/45 bg-warning-soft text-[#f0cf89]";
+  }
+  if (rank === 2) {
+    return "border-white/25 bg-white/10 text-text-primary";
+  }
+  if (rank === 3) {
+    return "border-[#c48f65]/40 bg-[#c48f65]/15 text-[#e2b48d]";
+  }
+  return "border-transparent bg-transparent text-text-muted";
+}
+
 export function PredictionsPanel({
   matchId,
   activeCycle,
@@ -101,22 +114,30 @@ export function PredictionsPanel({
     }
   }
 
+  // Count how many displayed entries share each rank/points value so ties are explicit.
+  const rankCounts = new Map<number, number>();
+  for (const entry of leaderboard) {
+    rankCounts.set(entry.rank, (rankCounts.get(entry.rank) ?? 0) + 1);
+  }
+
   return (
     <div className="space-y-4">
-      <div className="rounded-xl border border-white/[0.08] bg-[#111720] p-4">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-bold text-white">Predict Next Over</h3>
-            <p className="mt-0.5 text-xs text-slate-400">
+      <div className="kb-card p-4 sm:p-5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="font-display text-sm font-bold text-text-primary">
+              Predict Next Over
+            </h3>
+            <p className="mt-0.5 text-xs text-text-secondary">
               10 pts exact · 3 pts adjacent · locks on first ball
             </p>
           </div>
           {expectedOver ? (
-            <span className="shrink-0 whitespace-nowrap rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 tabular-nums">
+            <span className="kb-badge kb-badge-live shrink-0 font-mono tabular-nums">
               Inn {expectedOver.innings} · Ov {expectedOver.over + 1}
             </span>
           ) : (
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 text-[11px] font-semibold text-slate-400">
+            <span className="kb-badge kb-badge-neutral shrink-0">
               <Lock className="h-3 w-3" aria-hidden="true" />
               Locked
             </span>
@@ -124,20 +145,23 @@ export function PredictionsPanel({
         </div>
 
         {!expectedOver ? (
-          <div className="mt-3 rounded-lg border border-white/[0.06] bg-[#0A0E13]/70 p-3 text-xs text-slate-400">
+          <div className="kb-inset mt-4 p-3.5 text-xs leading-relaxed text-text-secondary">
             Predictions are locked right now. The next eligible over will unlock automatically.
           </div>
         ) : submittedForCurrent ? (
-          <div className="mt-3 flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+          <div className="kb-inset mt-4 flex items-start gap-2.5 border-accent-border bg-accent-soft p-3.5 text-xs text-[#d6e8a9]">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
             <span>
-              You predicted <strong className="font-mono">{submittedForCurrent.bucket}</strong>{" "}
+              You predicted{" "}
+              <strong className="font-mono font-bold text-text-primary">
+                {submittedForCurrent.bucket}
+              </strong>{" "}
               runs for Innings {submittedForCurrent.innings}, Over{" "}
               {submittedForCurrent.over + 1}. Good luck!
             </span>
           </div>
         ) : (
-          <div className="mt-3 space-y-3">
+          <div className="mt-4 space-y-3">
             <div
               role="radiogroup"
               aria-label="Predicted runs bucket"
@@ -155,10 +179,10 @@ export function PredictionsPanel({
                       setSelectedBucket(bucket);
                       setFeedback(null);
                     }}
-                    className={`min-h-[44px] rounded-lg border font-mono text-sm font-bold tabular-nums transition ${
+                    className={`min-h-[48px] rounded-xl border font-mono text-sm font-bold tabular-nums transition ${
                       active
-                        ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
-                        : "border-white/[0.1] bg-[#0A0E13] text-slate-300 hover:border-white/25 hover:text-white"
+                        ? "border-transparent bg-pill-active-bg text-pill-active-fg"
+                        : "border-border-subtle bg-canvas-subtle text-text-secondary hover:border-border-strong hover:text-text-primary"
                     }`}
                   >
                     {bucket}
@@ -171,12 +195,12 @@ export function PredictionsPanel({
               <button
                 type="button"
                 onClick={() => openAuthModal("login")}
-                className="flex min-h-[42px] w-full items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+                className="kb-btn kb-btn-primary min-h-[44px] w-full text-xs sm:text-sm"
               >
                 Log in as a fan to predict
               </button>
             ) : user.role !== "fan" ? (
-              <p className="rounded-lg border border-white/[0.06] bg-[#0A0E13]/70 px-3 py-2 text-xs text-slate-400">
+              <p className="kb-inset px-3.5 py-2.5 text-xs text-text-secondary">
                 Predictions are reserved for fan accounts.
               </p>
             ) : (
@@ -184,7 +208,7 @@ export function PredictionsPanel({
                 type="button"
                 disabled={!selectedBucket || submitting}
                 onClick={() => void handleSubmit()}
-                className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 text-sm font-semibold text-[#062016] transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-slate-500"
+                className="kb-btn kb-btn-accent min-h-[44px] w-full text-sm"
               >
                 {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                 Submit prediction
@@ -196,16 +220,16 @@ export function PredictionsPanel({
         {feedback && feedback.forKey === targetKey && (
           <div
             role={feedback.type === "error" ? "alert" : "status"}
-            className={`mt-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+            className={`kb-inset mt-3 flex items-start gap-2 px-3 py-2.5 text-xs ${
               feedback.type === "error"
-                ? "border-red-500/30 bg-red-500/10 text-red-200"
-                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                ? "border-danger/35 bg-danger-soft text-[#f2b3ae]"
+                : "border-success/35 bg-success-soft text-[#a8dfa9]"
             }`}
           >
             {feedback.type === "error" ? (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger" aria-hidden="true" />
             ) : (
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" aria-hidden="true" />
             )}
             <span>{feedback.text}</span>
           </div>
@@ -213,61 +237,78 @@ export function PredictionsPanel({
       </div>
 
       {/* Leaderboard */}
-      <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#111720]">
-        <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
-          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-300">
-            <Trophy className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+      <div className="kb-card overflow-hidden">
+        <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-canvas-subtle/60 px-4 py-3">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.06em] text-text-primary">
+            <Trophy className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
             Leaderboard
           </div>
-          <span className="text-[11px] text-slate-500">All cycles</span>
+          <span className="font-mono text-[11px] text-text-muted">All cycles</span>
         </div>
 
         {lbLoading ? (
           <div className="space-y-2 p-4" aria-busy="true">
             {[1, 2, 3].map((i) => (
-              <div key={i} className="h-8 animate-pulse rounded bg-white/[0.04]" />
+              <div key={i} className="h-9 animate-pulse rounded-lg bg-white/[0.04]" />
             ))}
           </div>
         ) : lbError ? (
-          <div role="alert" className="p-4 text-xs text-red-300">
+          <div role="alert" className="p-4 text-xs text-[#f2b3ae]">
             {lbError}
           </div>
         ) : leaderboard.length === 0 ? (
-          <div className="p-5 text-center text-xs text-slate-500">
-            No settled predictions yet. Be the first on the board!
+          <div className="px-5 py-8 text-center">
+            <p className="text-xs font-medium text-text-secondary">
+              No settled predictions yet
+            </p>
+            <p className="mt-1 text-[11px] text-text-muted">
+              Be the first on the board once an over finishes.
+            </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-white/[0.05] text-[10px] uppercase tracking-wider text-slate-500">
-                  <th className="px-3.5 py-2 font-medium">#</th>
+                <tr className="border-b border-border-subtle text-[11px] uppercase tracking-[0.05em] text-text-muted">
+                  <th className="px-4 py-2 font-medium">#</th>
                   <th className="px-2 py-2 font-medium">Fan</th>
                   <th className="px-2 py-2 text-right font-medium">Exact</th>
-                  <th className="px-3.5 py-2 text-right font-medium">Pts</th>
+                  <th className="px-4 py-2 text-right font-medium">Pts</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-white/[0.04]">
+              <tbody className="divide-y divide-border-subtle/70">
                 {leaderboard.slice(0, 15).map((entry) => {
                   const isMe = user?.id === entry.userId;
+                  const isTied = (rankCounts.get(entry.rank) ?? 0) > 1;
                   return (
                     <tr
                       key={entry.userId}
-                      className={isMe ? "bg-emerald-500/10" : "hover:bg-white/[0.02]"}
+                      className={`transition ${
+                        isMe
+                          ? "bg-accent-soft"
+                          : "hover:bg-surface-elevated/70"
+                      }`}
                     >
-                      <td className="px-3.5 py-2 font-mono font-bold text-slate-400 tabular-nums">
-                        {entry.rank}
+                      <td className="px-4 py-2.5">
+                        <span
+                          title={isTied ? `Tied for rank ${entry.rank}` : undefined}
+                          className={`inline-flex h-6 min-w-[24px] items-center justify-center rounded-full border px-1.5 font-mono text-[11px] font-bold tabular-nums ${getRankBadgeClass(entry.rank)}`}
+                        >
+                          {isTied ? `=${entry.rank}` : entry.rank}
+                        </span>
                       </td>
-                      <td className="max-w-[130px] truncate px-2 py-2 font-medium text-white">
+                      <td className="max-w-[140px] truncate px-2 py-2.5 font-medium text-text-primary">
                         {entry.name}
                         {isMe && (
-                          <span className="ml-1 text-[10px] text-emerald-400">(you)</span>
+                          <span className="ml-1.5 text-[11px] font-semibold text-accent">
+                            (you)
+                          </span>
                         )}
                       </td>
-                      <td className="px-2 py-2 text-right font-mono text-slate-400 tabular-nums">
+                      <td className="px-2 py-2.5 text-right font-mono text-text-secondary tabular-nums">
                         {entry.exactHits}
                       </td>
-                      <td className="px-3.5 py-2 text-right font-mono font-bold text-emerald-300 tabular-nums">
+                      <td className="px-4 py-2.5 text-right font-mono text-sm font-bold text-text-primary tabular-nums">
                         {entry.points}
                       </td>
                     </tr>

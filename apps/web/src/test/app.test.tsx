@@ -320,7 +320,7 @@ describe("AuthModal", () => {
     // Invalid email triggers validation error without calling API
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "bad-email" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "password123" } });
-    const submitBtn = screen.getAllByRole("button", { name: /^Log in$/i })[1]!;
+    const submitBtn = screen.getByRole("button", { name: /^Log in$/i });
     fireEvent.click(submitBtn);
     expect(await screen.findByText(/invalid email/i)).toBeInTheDocument();
     expect(loginSpy).not.toHaveBeenCalled();

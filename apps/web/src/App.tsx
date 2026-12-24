@@ -27,7 +27,7 @@ function RouteFallback() {
       aria-busy="true"
       aria-label="Loading page"
     >
-      <div className="h-44 animate-pulse rounded-xl border border-white/[0.06] bg-[#111720]" />
+      <div className="kb-card h-44 animate-pulse" />
     </div>
   );
 }
@@ -36,7 +36,7 @@ export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <div className="min-h-screen bg-[#0A0E13] text-[#F1F5F9]">
+        <div className="min-h-screen bg-transparent text-text-primary">
           <Navbar />
           <Suspense fallback={<RouteFallback />}>
             <Routes>

@@ -8,7 +8,7 @@ export function formatBallPill(ball: BallEvent): {
   if (ball.wicket) {
     return {
       label: ball.totalRuns > 0 ? `W+${ball.totalRuns}` : "W",
-      tone: "bg-red-500/20 text-red-300 ring-1 ring-red-500/40",
+      tone: "bg-danger-soft text-[#ec928b] ring-1 ring-danger/40",
       srLabel: `Wicket${ball.totalRuns > 0 ? ` and ${ball.totalRuns} runs` : ""}`,
     };
   }
@@ -16,7 +16,7 @@ export function formatBallPill(ball: BallEvent): {
   if (ball.runs === 6 && ball.legalBall) {
     return {
       label: "6",
-      tone: "bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/45",
+      tone: "bg-warning-soft text-[#ecc984] ring-1 ring-warning/45",
       srLabel: "Six runs",
     };
   }
@@ -24,7 +24,7 @@ export function formatBallPill(ball: BallEvent): {
   if (ball.runs === 4 && ball.legalBall) {
     return {
       label: "4",
-      tone: "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/45",
+      tone: "bg-success-soft text-[#96d89a] ring-1 ring-success/45",
       srLabel: "Four runs",
     };
   }
@@ -33,7 +33,7 @@ export function formatBallPill(ball: BallEvent): {
   if (tags.length > 0) {
     return {
       label: tags[0] ?? `${ball.totalRuns}`,
-      tone: "bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30",
+      tone: "bg-white/[0.08] text-[#d3d9d0] ring-1 ring-white/[0.14]",
       srLabel: `${ball.totalRuns} runs (${tags.join(", ")})`,
     };
   }
@@ -41,14 +41,14 @@ export function formatBallPill(ball: BallEvent): {
   if (ball.totalRuns === 0) {
     return {
       label: "•",
-      tone: "bg-white/[0.04] text-slate-400 ring-1 ring-white/[0.08]",
+      tone: "bg-white/[0.04] text-text-muted ring-1 ring-border-subtle",
       srLabel: "Dot ball",
     };
   }
 
   return {
     label: String(ball.totalRuns),
-    tone: "bg-white/[0.07] text-slate-100 ring-1 ring-white/[0.12]",
+    tone: "bg-white/[0.07] text-text-primary ring-1 ring-border-strong",
     srLabel: `${ball.totalRuns} run${ball.totalRuns === 1 ? "" : "s"}`,
   };
 }
