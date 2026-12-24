@@ -71,8 +71,8 @@ export class OutboxRelay {
     this.pollIntervalMs = options.pollIntervalMs ?? 250;
     this.leaseSeconds = options.leaseSeconds ?? 30;
     this.batchSize = options.batchSize ?? 25;
-    this.maxAttempts = options.maxAttempts ?? 5;
-    this.baseBackoffMs = options.baseBackoffMs ?? 500;
+    this.maxAttempts = options.maxAttempts ?? 10;
+    this.baseBackoffMs = options.baseBackoffMs ?? 2000;
     this.retentionDays = options.retentionDays ?? 7;
     this.pruneEveryMs = options.pruneEveryMs ?? 60 * 60 * 1000;
     this.onPublished = options.onPublished;
@@ -81,6 +81,46 @@ export class OutboxRelay {
 
   public get metrics(): { polls: number; published: number } {
     return { polls: this.pollsCount, published: this.publishedTotal };
+  }
+
+  private async recordFailure(
+    event: ClaimedOutboxEvent,
+    fence: { id: string; leaseOwner: string; attempts: number },
+    error: unknown,
+    stats: RelayTickStats,
+    permanent: boolean,
+  ): Promise<void> {
+    stats.failed += 1;
+    const message = error instanceof Error ? error.message : String(error);
+    try {
+      const marked = await markOutboxFailed(this.prisma, fence, {
+        errorMessage: message,
+        maxAttempts: this.maxAttempts,
+        baseBackoffMs: this.baseBackoffMs,
+        permanent,
+      });
+      if (!marked) {
+        stats.staleLeaseIgnored += 1;
+      } else if (permanent || fence.attempts >= this.maxAttempts) {
+        // Structured operational log for permanently FAILED events (never discarded).
+        console.error(
+          JSON.stringify({
+            level: "error",
+            event: "outbox_event_failed",
+            outboxId: event.id,
+            matchId: event.matchId,
+            eventType: event.eventType,
+            seq: event.seq,
+            attempts: event.attempts,
+            permanent,
+            lastError: message.slice(0, 1000),
+          }),
+        );
+      }
+    } catch (markErr) {
+      this.onError?.(markErr, event);
+    }
+    this.onError?.(error, event);
   }
 
   private async publishOne(
@@ -94,8 +134,32 @@ export class OutboxRelay {
       attempts: event.attempts,
     };
 
+    // Deterministic payload / serialization validation: fail fast without
+    // burning the extended retry budget reserved for transient outages.
+    if (
+      typeof event.payload !== "object" ||
+      event.payload === null ||
+      Array.isArray(event.payload)
+    ) {
+      await this.recordFailure(
+        event,
+        fence,
+        new Error("Malformed outbox event payload: expected JSON object"),
+        stats,
+        true,
+      );
+      return;
+    }
+
+    let serialized: string;
     try {
-      const serialized = JSON.stringify(event.payload);
+      serialized = JSON.stringify(event.payload);
+    } catch (error) {
+      await this.recordFailure(event, fence, error, stats, true);
+      return;
+    }
+
+    try {
       // Only mark PUBLISHED AFTER Redis publish resolves cleanly.
       await this.redis.publish(channel, serialized);
 
@@ -108,35 +172,8 @@ export class OutboxRelay {
         stats.staleLeaseIgnored += 1;
       }
     } catch (error) {
-      stats.failed += 1;
-      const message = error instanceof Error ? error.message : String(error);
-      try {
-        const marked = await markOutboxFailed(this.prisma, fence, {
-          errorMessage: message,
-          maxAttempts: this.maxAttempts,
-          baseBackoffMs: this.baseBackoffMs,
-        });
-        if (!marked) {
-          stats.staleLeaseIgnored += 1;
-        } else if (fence.attempts >= this.maxAttempts) {
-          // Structured operational log for permanently FAILED events (never discarded).
-          console.error(
-            JSON.stringify({
-              level: "error",
-              event: "outbox_event_failed",
-              outboxId: event.id,
-              matchId: event.matchId,
-              eventType: event.eventType,
-              seq: event.seq,
-              attempts: event.attempts,
-              lastError: message.slice(0, 1000),
-            }),
-          );
-        }
-      } catch (markErr) {
-        this.onError?.(markErr, event);
-      }
-      this.onError?.(error, event);
+      // Treat Redis transport/publish errors and unknown failures as retryable.
+      await this.recordFailure(event, fence, error, stats, false);
     }
   }
 

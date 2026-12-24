@@ -15,8 +15,8 @@ const workerEnvSchema = z.object({
   SIMULATOR_IDLE_PAUSE_MS: z.coerce.number().int().min(0).max(3600000).default(0),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(50).max(60000).default(10000),
   OUTBOX_LEASE_SECONDS: z.coerce.number().int().min(1).max(300).default(30),
-  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(5),
-  OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().min(50).max(60000).default(500),
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(10),
+  OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().min(50).max(60000).default(2000),
   OUTBOX_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
   RECONCILE_INTERVAL_MS: z.coerce.number().int().min(5000).max(600000).default(120000),
   COMMENTARY_ENABLED: z

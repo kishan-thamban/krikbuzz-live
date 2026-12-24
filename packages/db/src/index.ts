@@ -21,10 +21,12 @@ export {
 export {
   claimBallOutboxEvents,
   claimNonBallOutboxEvents,
+  computeOutboxBackoffSeconds,
   getOutboxEventById,
   listFailedOutboxEvents,
   markOutboxFailed,
   markOutboxPublished,
+  MAX_OUTBOX_BACKOFF_SECONDS,
   prunePublishedOutboxEvents,
   requeueFailedOutboxEvent,
   type ClaimedOutboxEvent,

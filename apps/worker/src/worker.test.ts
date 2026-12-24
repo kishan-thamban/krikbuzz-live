@@ -4,9 +4,11 @@ import {
   appendNextBall,
   claimBallOutboxEvents,
   claimNonBallOutboxEvents,
+  computeOutboxBackoffSeconds,
   createPrismaClient,
   markOutboxFailed,
   markOutboxPublished,
+  MAX_OUTBOX_BACKOFF_SECONDS,
   MatchStatus,
   OutboxStatus,
   prunePublishedOutboxEvents,
@@ -14,6 +16,7 @@ import {
 } from "@krikbuzz/db";
 import { getBallEventKey, getMatchEventsChannel } from "@krikbuzz/shared";
 import { Redis } from "ioredis";
+import { loadWorkerEnv } from "./env.js";
 import { OutboxRelay } from "./outboxRelay.js";
 import { DemoMatchSimulator } from "./simulator.js";
 
@@ -716,5 +719,251 @@ describe("demo simulator and transactional outbox relay", () => {
     });
     expect(remaining).toBe(0);
     expect(b1.ball.seq).toBe(1);
+  });
+
+  it("defaults outbox retry config to 10 attempts and 2000ms base backoff with 300s cap and supports env overrides", () => {
+    const defaults = loadWorkerEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: "postgresql://u:p@localhost:5432/krikbuzz_test",
+      REDIS_URL: "redis://localhost:6379/1",
+    });
+    expect(defaults.outboxMaxAttempts).toBe(10);
+    expect(defaults.outboxBackoffBaseMs).toBe(2000);
+    expect(MAX_OUTBOX_BACKOFF_SECONDS).toBe(300);
+
+    const overridden = loadWorkerEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: "postgresql://u:p@localhost:5432/krikbuzz_test",
+      REDIS_URL: "redis://localhost:6379/1",
+      OUTBOX_MAX_ATTEMPTS: "7",
+      OUTBOX_BACKOFF_BASE_MS: "1500",
+    });
+    expect(overridden.outboxMaxAttempts).toBe(7);
+    expect(overridden.outboxBackoffBaseMs).toBe(1500);
+
+    const schedule = Array.from({ length: 9 }, (_, i) =>
+      computeOutboxBackoffSeconds(i + 1, defaults.outboxBackoffBaseMs),
+    );
+    expect(schedule).toEqual([2, 4, 8, 16, 32, 64, 128, 256, 300]);
+    expect(schedule.reduce((sum, s) => sum + s, 0)).toBe(810);
+  });
+
+  it("retries transient Redis failures with exponential backoff before succeeding, and transitions to FAILED on attempt 10", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    const b1 = await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    // 1) Transient failure on attempt 1 -> PENDING with ~2s backoff, succeeds on attempt 2
+    let shouldFail = true;
+    const published: string[] = [];
+    const relay = new OutboxRelay({
+      prisma,
+      redis: {
+        async publish(_ch, msg) {
+          if (shouldFail) {
+            shouldFail = false;
+            throw new Error("Transient Redis TLS reset");
+          }
+          published.push(String(msg));
+          return 1;
+        },
+      },
+      pollIntervalMs: 10_000,
+    });
+
+    const beforeTick = Date.now();
+    await relay.tick();
+    const afterAttempt1 = await prisma.outboxEvent.findUnique({
+      where: { id: b1.outboxEventId },
+    });
+    expect(afterAttempt1?.status).toBe(OutboxStatus.PENDING);
+    expect(afterAttempt1?.attempts).toBe(1);
+    const delayMs = afterAttempt1!.availableAt.getTime() - beforeTick;
+    expect(delayMs).toBeGreaterThanOrEqual(1500);
+    expect(delayMs).toBeLessThanOrEqual(5000);
+
+    // Move past backoff window -> attempt 2 succeeds with identical eventId
+    await prisma.outboxEvent.update({
+      where: { id: b1.outboxEventId },
+      data: { availableAt: new Date(Date.now() - 1000) },
+    });
+    await relay.tick();
+    const afterAttempt2 = await prisma.outboxEvent.findUnique({
+      where: { id: b1.outboxEventId },
+    });
+    expect(afterAttempt2?.status).toBe(OutboxStatus.PUBLISHED);
+    expect(afterAttempt2?.attempts).toBe(2);
+    expect(published).toHaveLength(1);
+    expect(JSON.parse(published[0]!).eventId).toBe(getBallEventKey(matchId, 1));
+
+    // 2) Verify default maxAttempts = 10 stays PENDING through attempt 9 and becomes FAILED at attempt 10
+    const b2 = await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+    const alwaysFailRelay = new OutboxRelay({
+      prisma,
+      redis: {
+        async publish() {
+          throw new Error("Sustained Redis outage");
+        },
+      },
+      pollIntervalMs: 10_000,
+    });
+
+    for (let attempt = 1; attempt <= 9; attempt++) {
+      await prisma.outboxEvent.update({
+        where: { id: b2.outboxEventId },
+        data: { availableAt: new Date(Date.now() - 1000) },
+      });
+      await alwaysFailRelay.tick();
+      const row = await prisma.outboxEvent.findUnique({ where: { id: b2.outboxEventId } });
+      expect(row?.attempts).toBe(attempt);
+      expect(row?.status).toBe(OutboxStatus.PENDING);
+    }
+
+    await prisma.outboxEvent.update({
+      where: { id: b2.outboxEventId },
+      data: { availableAt: new Date(Date.now() - 1000) },
+    });
+    await alwaysFailRelay.tick();
+    const finalRow = await prisma.outboxEvent.findUnique({ where: { id: b2.outboxEventId } });
+    expect(finalRow?.attempts).toBe(10);
+    expect(finalRow?.status).toBe(OutboxStatus.FAILED);
+  });
+
+  it("fails fast to FAILED on malformed payload without consuming extended retry budget, while preserving fencing and head-of-line order", async () => {
+    await prisma.match.create({
+      data: {
+        id: matchId,
+        name: "Demo",
+        teamA: "India",
+        teamB: "Australia",
+        status: MatchStatus.LIVE,
+        oversLimit: 20,
+        nextSeq: 2,
+        cycle: 1,
+      },
+    });
+    const bad = await prisma.outboxEvent.create({
+      data: {
+        matchId,
+        eventType: "BALL_COMMITTED",
+        aggregateId: "bad-ball",
+        seq: 1,
+        payload: ["not", "an", "object"],
+        status: OutboxStatus.PENDING,
+      },
+    });
+    await appendNextBall(prisma, { matchId, autoLoop: true, rng: () => 0.1 });
+
+    let publishCalls = 0;
+    const relay = new OutboxRelay({
+      prisma,
+      redis: {
+        async publish() {
+          publishCalls += 1;
+          return 1;
+        },
+      },
+      maxAttempts: 10,
+      baseBackoffMs: 2000,
+    });
+
+    await relay.tick();
+    expect(publishCalls).toBe(0);
+
+    const badAfter = await prisma.outboxEvent.findUnique({ where: { id: bad.id } });
+    expect(badAfter?.status).toBe(OutboxStatus.FAILED);
+    expect(badAfter?.attempts).toBe(1);
+    expect(badAfter?.lastError).toContain("Malformed outbox event payload");
+
+    // Stale fence cannot overwrite a permanent failure either
+    const staleOverwrite = await markOutboxFailed(
+      prisma,
+      { id: bad.id, leaseOwner: "wrong-worker", attempts: 1 },
+      { errorMessage: "stale", maxAttempts: 10, baseBackoffMs: 2000, permanent: true },
+    );
+    expect(staleOverwrite).toBe(false);
+
+    // Later seq 2 stays strictly blocked behind FAILED seq 1
+    expect(
+      await claimBallOutboxEvents(prisma, {
+        workerId: "checker",
+        leaseSeconds: 30,
+        limit: 10,
+      }),
+    ).toHaveLength(0);
+
+    // Deterministic JSON.stringify throw (circular reference) also fails fast on attempt 1
+    const circular: Record<string, unknown> = {};
+    circular["self"] = circular;
+    const circRow = await prisma.outboxEvent.create({
+      data: {
+        matchId,
+        eventType: "CHAT_APPROVED",
+        aggregateId: "circ-chat",
+        seq: null,
+        payload: {},
+        status: OutboxStatus.PROCESSING,
+        leaseOwner: "circ-worker",
+        leaseExpiresAt: new Date(Date.now() + 30_000),
+        attempts: 1,
+      },
+    });
+    const fakePrisma = {
+      ...prisma,
+      $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join(" ");
+        if (sql.includes(`"seq" IS NULL`)) {
+          return [
+            {
+              id: circRow.id,
+              matchId,
+              eventType: "CHAT_APPROVED",
+              aggregateId: "circ-chat",
+              seq: null,
+              payload: circular,
+              status: "PROCESSING",
+              attempts: 1,
+              leaseOwner: "circ-worker",
+              leaseExpiresAt: circRow.leaseExpiresAt,
+              createdAt: circRow.createdAt,
+            },
+          ];
+        }
+        if (sql.includes(`"seq" IS NOT NULL`)) {
+          return [];
+        }
+        return prisma.$queryRaw(strings, ...values);
+      },
+      $executeRaw: prisma.$executeRaw.bind(prisma),
+    } as unknown as PrismaClient;
+
+    let circPublishCalls = 0;
+    const circRelay = new OutboxRelay({
+      prisma: fakePrisma,
+      redis: {
+        async publish() {
+          circPublishCalls += 1;
+          return 1;
+        },
+      },
+      maxAttempts: 10,
+      baseBackoffMs: 2000,
+    });
+    await circRelay.tick();
+    expect(circPublishCalls).toBe(0);
+    const circAfter = await prisma.outboxEvent.findUnique({ where: { id: circRow.id } });
+    expect(circAfter?.status).toBe(OutboxStatus.FAILED);
+    expect(circAfter?.attempts).toBe(1);
+    expect(circAfter?.lastError).toMatch(/circular/i);
   });
 });

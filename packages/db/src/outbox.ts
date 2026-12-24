@@ -149,15 +149,35 @@ export async function markOutboxPublished(
   return updated === 1;
 }
 
+export const MAX_OUTBOX_BACKOFF_SECONDS = 300;
+
+export function computeOutboxBackoffSeconds(
+  attempts: number,
+  baseBackoffMs: number,
+): number {
+  const exponent = Math.max(0, attempts - 1);
+  return Math.min(
+    MAX_OUTBOX_BACKOFF_SECONDS,
+    (baseBackoffMs * Math.pow(2, exponent)) / 1000,
+  );
+}
+
 export interface MarkFailedOptions {
   errorMessage: string;
   maxAttempts: number;
   baseBackoffMs: number;
+  /**
+   * When true (e.g., deterministic serialization or malformed payload error),
+   * transitions directly to FAILED without burning the extended retry budget.
+   * Lease fencing still applies identically.
+   */
+  permanent?: boolean;
 }
 
 /**
  * Fenced failure handler: reschedules as PENDING with exponential backoff, or marks
- * FAILED once maxAttempts is reached (holding head-of-line order until resolved).
+ * FAILED once maxAttempts is reached (or when marked permanent) — holding
+ * head-of-line order until resolved.
  * Returns false if this worker no longer holds the exact lease.
  */
 export async function markOutboxFailed(
@@ -166,7 +186,8 @@ export async function markOutboxFailed(
   options: MarkFailedOptions,
 ): Promise<boolean> {
   const truncatedError = options.errorMessage.slice(0, 1000);
-  const exhausted = fence.attempts >= options.maxAttempts;
+  const exhausted =
+    options.permanent === true || fence.attempts >= options.maxAttempts;
 
   if (exhausted) {
     const updated = await prisma.$executeRaw`
@@ -184,10 +205,9 @@ export async function markOutboxFailed(
     return updated === 1;
   }
 
-  const exponent = Math.max(0, fence.attempts - 1);
-  const backoffSeconds = Math.min(
-    300,
-    (options.baseBackoffMs * Math.pow(2, exponent)) / 1000,
+  const backoffSeconds = computeOutboxBackoffSeconds(
+    fence.attempts,
+    options.baseBackoffMs,
   );
 
   const updated = await prisma.$executeRaw`
