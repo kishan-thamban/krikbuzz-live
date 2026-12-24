@@ -320,7 +320,7 @@ export function ScoreboardHeader({
               Waiting for first delivery…
             </span>
           ) : (
-            <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-0.5 py-0.5">
               {recentBalls.map((ball) => (
                 <BallBadge key={ball.seq} ball={ball} size="sm" />
               ))}

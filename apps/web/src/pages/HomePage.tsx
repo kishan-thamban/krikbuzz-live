@@ -548,7 +548,7 @@ export function HomePage() {
                     )}
                   </div>
                   {recentBalls.length > 0 ? (
-                    <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                    <div className="no-scrollbar flex min-w-0 items-center gap-2 overflow-x-auto px-0.5 py-0.5">
                       {recentBalls.map((b) => (
                         <BallBadge key={b.seq} ball={b} size="sm" />
                       ))}
