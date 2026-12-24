@@ -1,9 +1,22 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowRight, RefreshCw, Radio } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { BallEvent } from "@krikbuzz/shared";
 import { api, type MatchScoreboardView } from "../lib/api.ts";
 import { BallBadge } from "../components/BallBadge.tsx";
+
+const HOME_POLL_INTERVAL_MS = 3000;
+
+function pickFeaturedMatch(
+  matches: readonly MatchScoreboardView[],
+): MatchScoreboardView | null {
+  return (
+    matches.find((m) => m.id === "demo") ??
+    matches.find((m) => m.status === "live") ??
+    matches[0] ??
+    null
+  );
+}
 
 function statusPill(status: MatchScoreboardView["status"]): string {
   if (status === "live") {
@@ -19,82 +32,129 @@ export function HomePage() {
   const [matches, setMatches] = useState<MatchScoreboardView[]>([]);
   const [recentBalls, setRecentBalls] = useState<BallEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function loadMatches() {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await api.listMatches();
-      setMatches(res.matches);
-      const featured =
-        res.matches.find((m) => m.id === "demo") ??
-        res.matches.find((m) => m.status === "live") ??
-        res.matches[0];
-      if (featured) {
-        try {
-          const ballsRes = await api.getBalls(
-            featured.id,
-            Math.max(0, featured.lastSeq - 6),
-          );
-          setRecentBalls(ballsRes.balls);
-        } catch {
-          setRecentBalls([]);
-        }
-      } else {
-        setRecentBalls([]);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load matches.");
-    } finally {
-      setLoading(false);
-    }
-  }
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const hasLoadedRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const lastBallsKeyRef = useRef<string | null>(null);
+  const fetchMatchesRef = useRef<
+    (options?: { background?: boolean; forceBalls?: boolean }) => Promise<void>
+  >(async () => undefined);
 
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
+  const clearScheduledPoll = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const fetchMatches = useCallback(
+    async (options: { background?: boolean; forceBalls?: boolean } = {}) => {
+      const { background = false, forceBalls = false } = options;
+      if (inFlightRef.current) return;
+
+      inFlightRef.current = true;
+      clearScheduledPoll();
+
+      if (!background) {
+        if (hasLoadedRef.current) {
+          setRefreshing(true);
+        } else {
+          setLoading(true);
+        }
+        setError(null);
+      }
+
       try {
         const res = await api.listMatches();
-        if (cancelled) return;
+        if (!mountedRef.current) return;
+
+        hasLoadedRef.current = true;
         setMatches(res.matches);
         setError(null);
-        const featuredMatch =
-          res.matches.find((m) => m.id === "demo") ??
-          res.matches.find((m) => m.status === "live") ??
-          res.matches[0];
-        if (featuredMatch) {
+
+        const featuredMatch = pickFeaturedMatch(res.matches);
+        if (!featuredMatch) {
+          lastBallsKeyRef.current = null;
+          setRecentBalls([]);
+          return;
+        }
+
+        const ballsKey = `${featuredMatch.id}:${featuredMatch.lastSeq}`;
+        if (forceBalls || ballsKey !== lastBallsKeyRef.current) {
           try {
             const ballsRes = await api.getBalls(
               featuredMatch.id,
               Math.max(0, featuredMatch.lastSeq - 6),
             );
-            if (!cancelled) setRecentBalls(ballsRes.balls);
+            if (!mountedRef.current) return;
+            lastBallsKeyRef.current = ballsKey;
+            setRecentBalls(ballsRes.balls);
           } catch {
-            if (!cancelled) setRecentBalls([]);
+            if (!mountedRef.current) return;
+            if (!background || lastBallsKeyRef.current === null) {
+              lastBallsKeyRef.current = null;
+              setRecentBalls([]);
+            }
           }
-        } else {
-          setRecentBalls([]);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!mountedRef.current) return;
+        // Keep existing live scoreboard visible during transient background poll failures.
+        if (!background || !hasLoadedRef.current) {
           setError(err instanceof Error ? err.message : "Failed to load matches.");
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        inFlightRef.current = false;
+        if (mountedRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+          if (!document.hidden) {
+            timerRef.current = window.setTimeout(() => {
+              void fetchMatchesRef.current({ background: true });
+            }, HOME_POLL_INTERVAL_MS);
+          }
+        }
+      }
+    },
+    [clearScheduledPoll],
+  );
+
+  useEffect(() => {
+    fetchMatchesRef.current = fetchMatches;
+  }, [fetchMatches]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearScheduledPoll();
+      } else {
+        void fetchMatches({ background: true });
       }
     };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
-  const featured =
-    matches.find((m) => m.id === "demo") ??
-    matches.find((m) => m.status === "live") ??
-    matches[0] ??
-    null;
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    // Defer initial fetch to a microtask so strict/lint rules never flag sync setState in effect.
+    timerRef.current = window.setTimeout(() => {
+      void fetchMatches({ background: true });
+    }, 0);
+
+    return () => {
+      mountedRef.current = false;
+      clearScheduledPoll();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [clearScheduledPoll, fetchMatches]);
+
+  const handleManualRefresh = () => {
+    void fetchMatches({ background: false, forceBalls: true });
+  };
+
+  const featured = pickFeaturedMatch(matches);
 
   const otherMatches = featured
     ? matches.filter((m) => m.id !== featured.id)
@@ -113,10 +173,14 @@ export function HomePage() {
         </div>
         <button
           type="button"
-          onClick={() => void loadMatches()}
-          className="flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:text-white"
+          onClick={handleManualRefresh}
+          disabled={refreshing}
+          className="flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-70"
         >
-          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`}
+            aria-hidden="true"
+          />
           Refresh
         </button>
       </div>
@@ -147,7 +211,7 @@ export function HomePage() {
           </div>
           <button
             type="button"
-            onClick={() => void loadMatches()}
+            onClick={handleManualRefresh}
             className="min-h-[40px] rounded-lg bg-red-500/20 px-4 text-xs font-semibold text-red-100 ring-1 ring-red-500/40 transition hover:bg-red-500/30"
           >
             Try again

@@ -159,6 +159,146 @@ describe("HomePage", () => {
     expect(screen.getByText("10/1")).toBeInTheDocument();
     expect(listSpy).toHaveBeenCalledTimes(3);
   });
+
+  it("auto-updates scores every 3s, skips redundant ball fetches, avoids overlaps, and cleans up on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      const updatedMatch: MatchScoreboardView = {
+        ...sampleMatch,
+        lastSeq: 3,
+        nextSeq: 4,
+        innings1: {
+          ...sampleMatch.innings1,
+          runs: 16,
+          legalBalls: 3,
+          overs: "0.3",
+          runRate: 32,
+          lastSeq: 3,
+          totalDeliveries: 3,
+        },
+      };
+
+      let resolveDeferred: ((v: { matches: MatchScoreboardView[] }) => void) | null = null;
+      const listSpy = vi
+        .spyOn(api, "listMatches")
+        .mockResolvedValueOnce({ matches: [sampleMatch] })
+        .mockResolvedValueOnce({ matches: [sampleMatch] }) // same lastSeq -> skip getBalls
+        .mockResolvedValueOnce({ matches: [updatedMatch] }) // new lastSeq -> fetch getBalls
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveDeferred = resolve;
+            }),
+        );
+      const ballsSpy = vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      // Initial load (deferred 0ms timer)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("10/1")).toBeInTheDocument();
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(ballsSpy).toHaveBeenCalledTimes(1);
+
+      // +3s poll with unchanged lastSeq -> no redundant getBalls call
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(ballsSpy).toHaveBeenCalledTimes(1);
+
+      // +3s poll with updated score and lastSeq -> UI updates automatically & fetches balls
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(3);
+      expect(ballsSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("16/1")).toBeInTheDocument();
+      expect(screen.getByText("(0.3 ov)")).toBeInTheDocument();
+
+      // Slow in-flight poll prevents overlapping manual Refresh request
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(4);
+      fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+      expect(listSpy).toHaveBeenCalledTimes(4);
+
+      await act(async () => {
+        resolveDeferred?.({ matches: [updatedMatch] });
+      });
+
+      // Unmount cleans up timer so no further polls occur
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses polling when tab is hidden and refreshes immediately when visible again", async () => {
+    vi.useFakeTimers();
+    const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    let isHidden = false;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => isHidden,
+    });
+
+    try {
+      const listSpy = vi.spyOn(api, "listMatches").mockResolvedValue({ matches: [sampleMatch] });
+      vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(1);
+
+      // Hide tab -> polling stops
+      isHidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(1);
+
+      // Show tab -> immediate refresh and resumes 3s polling
+      isHidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(listSpy).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(3);
+
+      unmount();
+    } finally {
+      if (origHidden) {
+        Object.defineProperty(document, "hidden", origHidden);
+      } else {
+        Reflect.deleteProperty(document, "hidden");
+      }
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("AuthModal", () => {
