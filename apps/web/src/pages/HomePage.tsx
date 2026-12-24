@@ -8,7 +8,9 @@ import { BrandMark } from "../components/ui/BrandMark.tsx";
 import { MatchCard } from "../components/ui/MatchCard.tsx";
 import { TeamMonogram } from "../components/ui/TeamMonogram.tsx";
 
-const HOME_POLL_INTERVAL_MS = 3000;
+const HOME_POLL_LIVE_INTERVAL_MS = 10_000;
+const HOME_POLL_IDLE_INTERVAL_MS = 60_000;
+const HOME_RECENT_BALLS_LIMIT = 6;
 
 function pickFeaturedMatch(
   matches: readonly MatchScoreboardView[],
@@ -69,6 +71,7 @@ export function HomePage() {
   const inFlightRef = useRef(false);
   const hasLoadedRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+  const pollIntervalRef = useRef<number>(HOME_POLL_LIVE_INTERVAL_MS);
   const lastBallsKeyRef = useRef<string | null>(null);
   const fetchMatchesRef = useRef<
     (options?: { background?: boolean; forceBalls?: boolean }) => Promise<void>
@@ -105,6 +108,9 @@ export function HomePage() {
         hasLoadedRef.current = true;
         setMatches(res.matches);
         setError(null);
+        pollIntervalRef.current = res.matches.some((m) => m.status === "live")
+          ? HOME_POLL_LIVE_INTERVAL_MS
+          : HOME_POLL_IDLE_INTERVAL_MS;
 
         const featuredMatch = pickFeaturedMatch(res.matches);
         if (!featuredMatch) {
@@ -113,12 +119,16 @@ export function HomePage() {
           return;
         }
 
-        const ballsKey = `${featuredMatch.id}:${featuredMatch.lastSeq}`;
+        const ballsKey = `${featuredMatch.id}:${featuredMatch.cycle}:${featuredMatch.lastSeq}`;
         if (forceBalls || ballsKey !== lastBallsKeyRef.current) {
           try {
             const ballsRes = await api.getBalls(
               featuredMatch.id,
-              Math.max(0, featuredMatch.lastSeq - 6),
+              Math.max(0, featuredMatch.lastSeq - HOME_RECENT_BALLS_LIMIT),
+              {
+                limit: HOME_RECENT_BALLS_LIMIT,
+                cycle: featuredMatch.cycle,
+              },
             );
             if (!mountedRef.current) return;
             lastBallsKeyRef.current = ballsKey;
@@ -143,9 +153,10 @@ export function HomePage() {
           setLoading(false);
           setRefreshing(false);
           if (!document.hidden) {
+            clearScheduledPoll();
             timerRef.current = window.setTimeout(() => {
               void fetchMatchesRef.current({ background: true });
-            }, HOME_POLL_INTERVAL_MS);
+            }, pollIntervalRef.current);
           }
         }
       }

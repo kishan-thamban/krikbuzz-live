@@ -89,8 +89,18 @@ export function createApp(deps: AppDependencies): Express {
     });
 
   if (deps.onMatchActivity) {
-    app.use("/api/matches", (_req, _res, next) => {
-      deps.onMatchActivity?.();
+    app.use("/api/matches", (req, _res, next) => {
+      // Passive homepage list polls (`GET /api/matches`) and read-only ball
+      // history reads (`GET /api/matches/:id/balls`) must NOT reset idle pause;
+      // match-page entries, WebSocket connects, and mutations still wake the simulator.
+      const isPassiveRead =
+        (req.method === "GET" || req.method === "HEAD") &&
+        (req.path === "/" ||
+          req.path === "" ||
+          /^\/[^/]+\/balls\/?$/.test(req.path));
+      if (!isPassiveRead) {
+        deps.onMatchActivity?.();
+      }
       next();
     });
   }

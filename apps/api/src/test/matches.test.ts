@@ -1,8 +1,10 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import {
   appendNextBall,
   DismissalType,
+  getMatchWithScore,
+  listMatchesWithScores,
   MatchStatus,
   OutboxStatus,
   UserRole,
@@ -335,5 +337,162 @@ describe("match APIs, scoring, sequencing, and rollback", () => {
     expect((await request(app).get("/api/matches/demo/balls?limit=abc")).status).toBe(400);
     expect((await request(app).get("/api/matches/demo/balls?cycle=0")).status).toBe(400);
     expect((await request(app).get("/api/matches/demo/balls?cycle=abc")).status).toBe(400);
+  });
+
+  it("batches listMatchesWithScores into at most 2 queries with exact scoreboard parity", async () => {
+    const matchFindSpy = vi.spyOn(ctx.prisma.match, "findMany");
+    const ballFindSpy = vi.spyOn(ctx.prisma.ball, "findMany");
+
+    // 1) Zero matches -> 1 query only (ball query skipped)
+    await ctx.prisma.match.deleteMany({});
+    expect(await listMatchesWithScores(ctx.prisma)).toEqual([]);
+    expect(matchFindSpy).toHaveBeenCalledTimes(1);
+    expect(ballFindSpy).toHaveBeenCalledTimes(0);
+
+    // 2) Single match with no active-cycle balls (nextSeq = 1) -> 1 query only
+    matchFindSpy.mockClear();
+    ballFindSpy.mockClear();
+    await ctx.prisma.match.create({
+      data: {
+        id: "solo",
+        name: "Solo Upcoming",
+        teamA: "India",
+        teamB: "New Zealand",
+        status: MatchStatus.UPCOMING,
+        oversLimit: 20,
+        nextSeq: 1,
+        cycle: 1,
+      },
+    });
+    const soloViews = await listMatchesWithScores(ctx.prisma);
+    expect(matchFindSpy).toHaveBeenCalledTimes(1);
+    expect(ballFindSpy).toHaveBeenCalledTimes(0);
+    expect(soloViews).toHaveLength(1);
+    expect(soloViews[0]).toEqual(await getMatchWithScore(ctx.prisma, "solo"));
+
+    // 3) Multiple matches (upcoming, live multi-cycle, live empty-cycle, completed) -> exactly 2 queries
+    await ctx.prisma.match.createMany({
+      data: [
+        {
+          id: "live-multi",
+          name: "Live Multi-Cycle",
+          teamA: "India",
+          teamB: "Australia",
+          status: MatchStatus.LIVE,
+          oversLimit: 1,
+          nextSeq: 1,
+          cycle: 1,
+        },
+        {
+          id: "live-empty",
+          name: "Live No Balls",
+          teamA: "Pakistan",
+          teamB: "Sri Lanka",
+          status: MatchStatus.LIVE,
+          oversLimit: 5,
+          nextSeq: 1,
+          cycle: 1,
+        },
+        {
+          id: "done-match",
+          name: "Completed Match",
+          teamA: "England",
+          teamB: "South Africa",
+          status: MatchStatus.COMPLETED,
+          oversLimit: 1,
+          nextSeq: 1,
+          cycle: 1,
+        },
+      ],
+    });
+
+    // Advance live-multi into cycle 2 so historical cycle 1 balls exist alongside active cycle 2 balls.
+    await appendNextBall(ctx.prisma, {
+      matchId: "live-multi",
+      autoLoop: true,
+      draft: {
+        runs: 6,
+        wideRuns: 0,
+        noBallRuns: 0,
+        byeRuns: 0,
+        legByeRuns: 0,
+        penaltyRuns: 0,
+        wicket: false,
+        dismissalType: null,
+        dismissedBatter: null,
+      },
+    });
+    await ctx.prisma.match.update({
+      where: { id: "live-multi" },
+      data: { cycle: 2 },
+    });
+    await appendNextBall(ctx.prisma, {
+      matchId: "live-multi",
+      autoLoop: true,
+      draft: {
+        runs: 2,
+        wideRuns: 0,
+        noBallRuns: 0,
+        byeRuns: 0,
+        legByeRuns: 0,
+        penaltyRuns: 0,
+        wicket: false,
+        dismissalType: null,
+        dismissedBatter: null,
+      },
+    });
+
+    // Record 1 delivery on done-match and mark completed.
+    await appendNextBall(ctx.prisma, {
+      matchId: "done-match",
+      autoLoop: false,
+      draft: {
+        runs: 4,
+        wideRuns: 0,
+        noBallRuns: 0,
+        byeRuns: 0,
+        legByeRuns: 0,
+        penaltyRuns: 0,
+        wicket: false,
+        dismissalType: null,
+        dismissedBatter: null,
+      },
+    });
+    await ctx.prisma.match.update({
+      where: { id: "done-match" },
+      data: { status: MatchStatus.COMPLETED },
+    });
+
+    matchFindSpy.mockClear();
+    ballFindSpy.mockClear();
+    const batched = await listMatchesWithScores(ctx.prisma);
+
+    // Exactly 1 match query + 1 batched ball query regardless of 4 matches.
+    expect(matchFindSpy).toHaveBeenCalledTimes(1);
+    expect(ballFindSpy).toHaveBeenCalledTimes(1);
+    expect(batched).toHaveLength(4);
+
+    // Verify ordering matches status ASC, createdAt ASC and every match matches getMatchWithScore exactly.
+    for (const view of batched) {
+      const single = await getMatchWithScore(ctx.prisma, view.id);
+      expect(view).toEqual(single);
+    }
+
+    // Verify active-cycle isolation: cycle 1's 6 runs must NOT leak into live-multi's cycle 2 score (2 runs).
+    const multiView = batched.find((m) => m.id === "live-multi");
+    expect(multiView?.cycle).toBe(2);
+    expect(multiView?.innings1.runs).toBe(2);
+    expect(multiView?.innings1.totalDeliveries).toBe(1);
+
+    const emptyLiveView = batched.find((m) => m.id === "live-empty");
+    expect(emptyLiveView?.innings1.runs).toBe(0);
+    expect(emptyLiveView?.innings1.totalDeliveries).toBe(0);
+
+    const doneView = batched.find((m) => m.id === "done-match");
+    expect(doneView?.status).toBe("completed");
+    expect(doneView?.innings1.runs).toBe(4);
+
+    matchFindSpy.mockRestore();
+    ballFindSpy.mockRestore();
   });
 });

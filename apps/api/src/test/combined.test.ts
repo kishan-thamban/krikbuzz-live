@@ -1,9 +1,15 @@
+import http from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import request from "supertest";
+import { WebSocket } from "ws";
+import { MatchStatus, UserRole } from "@krikbuzz/db";
 import { createApp } from "../app.js";
 import { loadEnv } from "../lib/env.js";
+import { createJwtHelpers } from "../lib/jwt.js";
 import { createServiceLifecycle, createShutdownSignalHandler } from "../lib/lifecycle.js";
+import { createRedisClient } from "../lib/redis.js";
 import type { HealthWorkerStatus } from "../routes/health.js";
+import { MatchWebSocketHub } from "../ws/hub.js";
 import { createTestContext } from "./clients.js";
 
 describe("combined free-tier API + worker mode", () => {
@@ -69,10 +75,113 @@ describe("combined free-tier API + worker mode", () => {
       // Health checks must NEVER wake an idle-paused simulator.
       expect(onMatchActivity).not.toHaveBeenCalled();
 
-      // Match API traffic triggers activity callback to resume simulation.
+      // Passive homepage list polls and read-only ball history reads must NOT reset idle pause.
       await request(app).get("/api/matches");
+      await request(app).get("/api/matches/demo/balls?since=0&limit=6&cycle=1");
+      expect(onMatchActivity).not.toHaveBeenCalled();
+
+      // Match-page entry and mutating requests DO trigger activity notification.
+      await request(app).get("/api/matches/demo");
       expect(onMatchActivity).toHaveBeenCalledTimes(1);
+
+      await request(app).post("/api/matches/demo/predictions").send({});
+      expect(onMatchActivity).toHaveBeenCalledTimes(2);
     } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  it("wakes simulator on WebSocket connection and reflects upcoming-to-live transitions without WS viewers", async () => {
+    const ctx = createTestContext();
+    const redisSub = createRedisClient(ctx.env.redisUrl);
+    const onMatchActivity = vi.fn();
+    const onClientActivity = vi.fn();
+    let hub: MatchWebSocketHub | null = null;
+    let server: http.Server | null = null;
+
+    try {
+      await ctx.prisma.outboxEvent.deleteMany({});
+      await ctx.prisma.ball.deleteMany({});
+      await ctx.prisma.match.deleteMany({});
+      await ctx.prisma.user.deleteMany({});
+
+      await ctx.prisma.match.create({
+        data: {
+          id: "upcoming-demo",
+          name: "Upcoming Demo",
+          teamA: "India",
+          teamB: "England",
+          status: MatchStatus.UPCOMING,
+          oversLimit: 5,
+          nextSeq: 1,
+          cycle: 1,
+        },
+      });
+      const admin = await ctx.prisma.user.create({
+        data: {
+          email: "combined-admin@test.local",
+          name: "Admin",
+          passwordHash: "hash-not-used",
+          role: UserRole.ADMIN,
+        },
+      });
+      const adminToken = createJwtHelpers(ctx.env).signAccessToken({
+        sub: admin.id,
+        role: "admin",
+      });
+
+      const app = createApp({ ...ctx, onMatchActivity });
+      server = http.createServer(app);
+      await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+
+      hub = new MatchWebSocketHub({
+        server,
+        prisma: ctx.prisma,
+        redisSub,
+        heartbeatIntervalMs: 0,
+        onClientActivity,
+      });
+
+      // Homepage sees match as upcoming without waking the simulator.
+      const before = await request(app).get("/api/matches");
+      expect(before.status).toBe(200);
+      expect(before.body.matches[0]).toMatchObject({ id: "upcoming-demo", status: "upcoming" });
+      expect(onMatchActivity).not.toHaveBeenCalled();
+
+      // Admin mutation starts the match -> wakes activity and transitions to live in DB.
+      const simRes = await request(app)
+        .post("/api/matches/upcoming-demo/simulate")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ runs: 4 });
+      expect(simRes.status).toBe(201);
+      expect(onMatchActivity).toHaveBeenCalledTimes(1);
+
+      // Next passive homepage poll discovers the live status immediately without any WS client connected.
+      const after = await request(app).get("/api/matches");
+      expect(after.status).toBe(200);
+      expect(after.body.matches[0]).toMatchObject({
+        id: "upcoming-demo",
+        status: "live",
+        innings1: { runs: 4 },
+      });
+      expect(onMatchActivity).toHaveBeenCalledTimes(1);
+
+      // Opening a WebSocket connection wakes simulator via onClientActivity.
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws?matchId=upcoming-demo&since=0`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", resolve);
+        ws.once("error", reject);
+      });
+      expect(onClientActivity).toHaveBeenCalledTimes(1);
+      ws.close();
+    } finally {
+      if (hub) await hub.close();
+      if (server?.listening) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+      }
+      await redisSub.quit();
       await ctx.cleanup();
     }
   });

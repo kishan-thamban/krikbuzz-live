@@ -107,24 +107,50 @@ export async function listMatchesWithScores(
     orderBy: [{ status: "asc" }, { createdAt: "asc" }],
   });
 
-  const views: MatchScoreboardView[] = [];
-  for (const match of matches) {
-    const balls = await prisma.ball.findMany({
-      where: { matchId: match.id, cycle: match.cycle },
-      orderBy: { seq: "asc" },
+  if (matches.length === 0) {
+    return [];
+  }
+
+  const eligibleMatches = matches.filter((match) => match.nextSeq > 1);
+  const ballsByMatchCycle = new Map<string, BallEvent[]>();
+
+  if (eligibleMatches.length > 0) {
+    const ballRows = await prisma.ball.findMany({
+      where: {
+        OR: eligibleMatches.map((match) => ({
+          matchId: match.id,
+          cycle: match.cycle,
+        })),
+      },
+      orderBy: [{ matchId: "asc" }, { seq: "asc" }],
     });
+
+    for (const row of ballRows) {
+      const key = `${row.matchId}:${row.cycle}`;
+      const existing = ballsByMatchCycle.get(key);
+      const event = toBallEvent(row);
+      if (existing) {
+        existing.push(event);
+      } else {
+        ballsByMatchCycle.set(key, [event]);
+      }
+    }
+  }
+
+  return matches.map((match) => {
+    const ballsInCycle =
+      ballsByMatchCycle.get(`${match.id}:${match.cycle}`) ?? [];
     const state = deriveMatchState({
       cycle: match.cycle,
       oversLimit: match.oversLimit,
       teamA: match.teamA,
       teamB: match.teamB,
       status: dbToMatchStatus(match.status),
-      ballsInCycle: balls.map(toBallEvent),
+      ballsInCycle,
       autoLoop: false,
     });
-    views.push(toMatchScoreboardView(match, state));
-  }
-  return views;
+    return toMatchScoreboardView(match, state);
+  });
 }
 
 export async function getMatchWithScore(

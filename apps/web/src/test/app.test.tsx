@@ -160,7 +160,7 @@ describe("HomePage", () => {
     expect(listSpy).toHaveBeenCalledTimes(3);
   });
 
-  it("auto-updates scores every 3s, skips redundant ball fetches, avoids overlaps, and cleans up on unmount", async () => {
+  it("auto-updates live scores every 10s with bounded recent-ball options, skips redundant fetches, avoids overlaps, and cleans up on unmount", async () => {
     vi.useFakeTimers();
     try {
       const updatedMatch: MatchScoreboardView = {
@@ -198,33 +198,47 @@ describe("HomePage", () => {
         </MemoryRouter>,
       );
 
-      // Initial load (deferred 0ms timer)
+      // Initial load (deferred 0ms timer) uses bounded limit=6 and active cycle
       await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
       });
       expect(screen.getByText("10/1")).toBeInTheDocument();
       expect(listSpy).toHaveBeenCalledTimes(1);
       expect(ballsSpy).toHaveBeenCalledTimes(1);
+      expect(ballsSpy).toHaveBeenNthCalledWith(1, "demo", 0, {
+        limit: 6,
+        cycle: sampleMatch.cycle,
+      });
 
-      // +3s poll with unchanged lastSeq -> no redundant getBalls call
+      // No premature poll at 3s or 9s
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(3000);
+        await vi.advanceTimersByTimeAsync(9000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(1);
+
+      // +10s poll with unchanged cycle:lastSeq -> no redundant getBalls call
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
       });
       expect(listSpy).toHaveBeenCalledTimes(2);
       expect(ballsSpy).toHaveBeenCalledTimes(1);
 
-      // +3s poll with updated score and lastSeq -> UI updates automatically & fetches balls
+      // +10s poll with updated score and lastSeq -> UI updates automatically & fetches bounded recent balls
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(3000);
+        await vi.advanceTimersByTimeAsync(10_000);
       });
       expect(listSpy).toHaveBeenCalledTimes(3);
       expect(ballsSpy).toHaveBeenCalledTimes(2);
+      expect(ballsSpy).toHaveBeenNthCalledWith(2, "demo", 0, {
+        limit: 6,
+        cycle: updatedMatch.cycle,
+      });
       expect(screen.getByText("16/1")).toBeInTheDocument();
       expect(screen.getByText("(0.3 ov)")).toBeInTheDocument();
 
       // Slow in-flight poll prevents overlapping manual Refresh request
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(3000);
+        await vi.advanceTimersByTimeAsync(10_000);
       });
       expect(listSpy).toHaveBeenCalledTimes(4);
       fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
@@ -237,9 +251,78 @@ describe("HomePage", () => {
       // Unmount cleans up timer so no further polls occur
       unmount();
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(9000);
+        await vi.advanceTimersByTimeAsync(60_000);
       });
       expect(listSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("polls every 60s when no match is live and switches to 10s once a match becomes live", async () => {
+    vi.useFakeTimers();
+    try {
+      const upcomingMatch: MatchScoreboardView = {
+        ...sampleMatch,
+        status: "upcoming",
+        lastSeq: 0,
+        nextSeq: 1,
+        innings1: {
+          ...sampleMatch.innings1,
+          runs: 0,
+          wickets: 0,
+          legalBalls: 0,
+          overs: "0.0",
+          runRate: 0,
+          lastSeq: 0,
+          totalDeliveries: 0,
+        },
+      };
+      const liveMatch: MatchScoreboardView = { ...sampleMatch, status: "live" };
+
+      const listSpy = vi
+        .spyOn(api, "listMatches")
+        .mockResolvedValueOnce({ matches: [upcomingMatch] })
+        .mockResolvedValueOnce({ matches: [liveMatch] })
+        .mockResolvedValueOnce({ matches: [liveMatch] });
+      vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+
+      const { unmount } = render(
+        <MemoryRouter>
+          <HomePage />
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(1);
+
+      // No poll at 10s or 59s while only upcoming matches exist
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(59_000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(1);
+
+      // At 60s, poll discovers match transitioned to live
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("10/1")).toBeInTheDocument();
+
+      // Polling automatically accelerates to 10s while live (no duplicate timers)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(3);
+
+      unmount();
     } finally {
       vi.useRealTimers();
     }
@@ -273,11 +356,11 @@ describe("HomePage", () => {
       isHidden = true;
       document.dispatchEvent(new Event("visibilitychange"));
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(9000);
+        await vi.advanceTimersByTimeAsync(20_000);
       });
       expect(listSpy).toHaveBeenCalledTimes(1);
 
-      // Show tab -> immediate refresh and resumes 3s polling
+      // Show tab -> immediate refresh and resumes 10s live polling
       isHidden = false;
       await act(async () => {
         document.dispatchEvent(new Event("visibilitychange"));
@@ -285,7 +368,12 @@ describe("HomePage", () => {
       expect(listSpy).toHaveBeenCalledTimes(2);
 
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(3000);
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(listSpy).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
       });
       expect(listSpy).toHaveBeenCalledTimes(3);
 
