@@ -30,6 +30,8 @@ export interface MatchWebSocketHubOptions {
   maxPayloadBytes?: number;
   maxBufferSize?: number;
   maxReplayPages?: number;
+  /** Max simultaneous DB catch-up replays dispatched on Redis reconnect (default: 2). */
+  maxReconnectRecoveryConcurrency?: number;
   gapRetryMs?: number;
   maxGapRetries?: number;
   onInvalidPayload?: (channel: string, reason: string) => void;
@@ -46,6 +48,8 @@ export interface ConnectedClient {
   stream: OrderedClientStream;
   /** Bounded FIFO dedupe cache for non-ball events (chat/leaderboard); never affects ball `lastSentSeq`. */
   seenAuxKeys: Set<string>;
+  /** Set when Redis reconnects while a DB replay is already in flight; triggers one coalesced follow-up. */
+  needsReconnectRecovery: boolean;
   alive: boolean;
 }
 
@@ -74,6 +78,7 @@ export class MatchWebSocketHub {
   protected readonly maxBufferedAmountBytes: number;
   protected readonly maxBufferSize: number;
   protected readonly maxReplayPages: number;
+  protected readonly maxReconnectRecoveryConcurrency: number;
   protected readonly gapRetryMs: number;
   protected readonly maxGapRetries: number;
   protected readonly onInvalidPayload?: (channel: string, reason: string) => void;
@@ -84,6 +89,9 @@ export class MatchWebSocketHub {
   ) => Promise<void> | void;
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private readonly recoveryQueue: ConnectedClient[] = [];
+  private readonly queuedForRecovery = new Set<ConnectedClient>();
+  private activeRecoveries = 0;
   private hasConnectedOnce = false;
   private closed = false;
 
@@ -102,6 +110,10 @@ export class MatchWebSocketHub {
     this.maxBufferedAmountBytes = options.maxBufferedAmountBytes ?? 1_048_576; // 1 MiB
     this.maxBufferSize = options.maxBufferSize ?? 500;
     this.maxReplayPages = Math.max(1, options.maxReplayPages ?? 10); // 10 * 300 = 3,000 balls/pass
+    this.maxReconnectRecoveryConcurrency = Math.max(
+      1,
+      options.maxReconnectRecoveryConcurrency ?? 2,
+    );
     this.gapRetryMs = options.gapRetryMs ?? 100;
     this.maxGapRetries = options.maxGapRetries ?? 10;
     this.onInvalidPayload = options.onInvalidPayload;
@@ -251,14 +263,80 @@ export class MatchWebSocketHub {
 
   protected unregisterClient(client: ConnectedClient): void {
     client.stream.closed = true;
+    client.needsReconnectRecovery = false;
     client.stream.clearGapTimer();
     client.stream.clearBuffer();
+    this.removeFromRecoveryQueue(client);
 
     const room = this.rooms.get(client.matchId);
     if (!room) return;
     room.delete(client);
     if (room.size === 0) {
       void this.unsubscribeIfEmpty(client.matchId);
+    }
+  }
+
+  private isClientRegisteredAndSubscribed(client: ConnectedClient): boolean {
+    return (
+      !this.closed &&
+      !client.stream.closed &&
+      (this.rooms.get(client.matchId)?.has(client) ?? false) &&
+      this.subscribedChannels.has(getMatchEventsChannel(client.matchId))
+    );
+  }
+
+  private removeFromRecoveryQueue(client: ConnectedClient): void {
+    if (!this.queuedForRecovery.delete(client)) return;
+    const idx = this.recoveryQueue.indexOf(client);
+    if (idx !== -1) {
+      this.recoveryQueue.splice(idx, 1);
+    }
+  }
+
+  private enqueueReconnectRecovery(client: ConnectedClient): void {
+    if (!this.isClientRegisteredAndSubscribed(client)) {
+      client.needsReconnectRecovery = false;
+      return;
+    }
+    if (client.stream.replayInFlight) {
+      // Record ONE coalesced follow-up recovery instead of silently discarding
+      // this reconnect notification; processed through this bounded queue when
+      // the active replay clears replayInFlight.
+      client.needsReconnectRecovery = true;
+      return;
+    }
+    if (this.queuedForRecovery.has(client)) {
+      return;
+    }
+    client.needsReconnectRecovery = false;
+    this.queuedForRecovery.add(client);
+    this.recoveryQueue.push(client);
+    this.drainRecoveryQueue();
+  }
+
+  private drainRecoveryQueue(): void {
+    while (
+      !this.closed &&
+      this.activeRecoveries < this.maxReconnectRecoveryConcurrency &&
+      this.recoveryQueue.length > 0
+    ) {
+      const client = this.recoveryQueue.shift()!;
+      this.queuedForRecovery.delete(client);
+      if (!this.isClientRegisteredAndSubscribed(client)) {
+        client.needsReconnectRecovery = false;
+        continue;
+      }
+      if (client.stream.replayInFlight) {
+        client.needsReconnectRecovery = true;
+        continue;
+      }
+      this.activeRecoveries += 1;
+      void this.recoverFromDatabase(client, false)
+        .catch(() => undefined)
+        .finally(() => {
+          this.activeRecoveries -= 1;
+          this.drainRecoveryQueue();
+        });
     }
   }
 
@@ -273,6 +351,7 @@ export class MatchWebSocketHub {
         maxBufferSize: this.maxBufferSize,
       }),
       seenAuxKeys: new Set<string>(),
+      needsReconnectRecovery: false,
       alive: true,
     };
 
@@ -310,11 +389,12 @@ export class MatchWebSocketHub {
     try {
       await this.ensureSubscribed(client.matchId);
     } catch {
+      // Transient Redis subscription outage -> 1013 (Try Again Later).
       this.sendErrorAndClose(
         client,
         "SUBSCRIPTION_UNAVAILABLE",
         "Event subscription unavailable. Please reconnect.",
-        1011,
+        1013,
       );
       return;
     }
@@ -334,10 +414,15 @@ export class MatchWebSocketHub {
     client: ConnectedClient,
     isInitial: boolean,
   ): Promise<void> {
-    if (client.stream.closed || this.closed) return;
+    if (client.stream.closed || this.closed) {
+      client.needsReconnectRecovery = false;
+      return;
+    }
     client.stream.mode = "REPLAYING";
     client.stream.replayInFlight = true;
     client.stream.clearGapTimer();
+
+    let shouldEnqueueFollowUp = false;
 
     // Stream missed balls in bounded pages (and cap total pages per replay pass)
     // so neither DB reads nor heap spikes are unbounded on long disconnections,
@@ -364,8 +449,10 @@ export class MatchWebSocketHub {
           return;
         }
 
+        // Verify match existence once on page 1; skip redundant match lookups on pages 2+.
         const result = await listBallsSince(this.prisma, client.matchId, cursor, {
           limit: DEFAULT_BALLS_PAGE_SIZE,
+          skipMatchCheck: pagesFetched > 0,
         });
         pagesFetched += 1;
         if (!result.exists) {
@@ -408,10 +495,24 @@ export class MatchWebSocketHub {
       );
       return;
     } finally {
+      // Clear replayInFlight and capture/clear needsReconnectRecovery atomically
+      // in the same synchronous turn (no await between them) so a reconnect
+      // notification cannot be lost in the handoff window.
       client.stream.replayInFlight = false;
+      if (client.needsReconnectRecovery) {
+        client.needsReconnectRecovery = false;
+        shouldEnqueueFollowUp = this.isClientRegisteredAndSubscribed(client);
+      }
     }
 
     if (client.stream.closed || this.closed) return;
+
+    if (shouldEnqueueFollowUp) {
+      // Stay in REPLAYING mode and route the follow-up through the bounded
+      // reconnect queue so no ball committed during the Redis outage is skipped.
+      this.enqueueReconnectRecovery(client);
+      return;
+    }
 
     if (isInitial || client.stream.bufferedCount > 0) {
       this.drainAndTransition(client);
@@ -691,9 +792,7 @@ export class MatchWebSocketHub {
       const room = this.rooms.get(matchId);
       if (!room) continue;
       for (const client of Array.from(room)) {
-        if (!client.stream.closed && !client.stream.replayInFlight) {
-          void this.recoverFromDatabase(client, false);
-        }
+        this.enqueueReconnectRecovery(client);
       }
     }
   }
@@ -726,10 +825,13 @@ export class MatchWebSocketHub {
     this.server.off("upgrade", this.upgradeHandler);
     this.redisSub.off("message", this.redisMessageHandler);
     this.redisSub.off("ready", this.redisReadyHandler);
+    this.recoveryQueue.length = 0;
+    this.queuedForRecovery.clear();
 
     for (const room of this.rooms.values()) {
       for (const client of Array.from(room)) {
         client.stream.closed = true;
+        client.needsReconnectRecovery = false;
         client.stream.clearGapTimer();
         client.stream.clearBuffer();
         if (

@@ -181,6 +181,11 @@ export interface ListBallsOptions {
   limit?: number;
   /** Optional cycle filter so initial match loads avoid fetching all historical demo cycles. */
   cycle?: number;
+  /**
+   * Skips the match-existence lookup when the caller already verified the match
+   * (e.g., pages 2+ within a single bounded WebSocket replay pass).
+   */
+  skipMatchCheck?: boolean;
 }
 
 export interface ListBallsResult {
@@ -202,12 +207,14 @@ export async function listBallsSince(
     Math.max(1, Math.floor(options.limit ?? DEFAULT_BALLS_PAGE_SIZE)),
   );
 
-  const match = await prisma.match.findUnique({
-    where: { id: matchId },
-    select: { id: true },
-  });
-  if (!match) {
-    return { exists: false, balls: [], hasMore: false, nextSince: safeSince };
+  if (!options.skipMatchCheck) {
+    const match = await prisma.match.findUnique({
+      where: { id: matchId },
+      select: { id: true },
+    });
+    if (!match) {
+      return { exists: false, balls: [], hasMore: false, nextSince: safeSince };
+    }
   }
 
   const rows = await prisma.ball.findMany({

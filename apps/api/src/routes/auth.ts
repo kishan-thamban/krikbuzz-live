@@ -18,6 +18,7 @@ import {
 import { PUBLIC_USER_SELECT, toAuthUser } from "../middleware/auth.js";
 import {
   checkRateLimitCount,
+  clearRateLimitKey,
   consumeRateLimit,
   createIpRateLimitMiddleware,
 } from "../middleware/rateLimit.js";
@@ -158,7 +159,7 @@ export function createAuthRouter(deps: {
         }
 
         // Clear failed-attempt counter on successful login (no permanent lockouts).
-        await deps.redis.del(failKey);
+        await clearRateLimitKey(deps.redis, failKey);
 
         const user = toAuthUser(record);
         const token = deps.jwt.signAccessToken({

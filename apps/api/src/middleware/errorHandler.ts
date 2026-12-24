@@ -22,6 +22,16 @@ export function createErrorHandler(env: Pick<AppEnv, "nodeEnv">) {
     _next: NextFunction,
   ): void => {
     if (err instanceof AppError) {
+      if (
+        err.code === "RATE_LIMIT_UNAVAILABLE" &&
+        "retryAfterSeconds" in err &&
+        typeof (err as { retryAfterSeconds?: unknown }).retryAfterSeconds === "number"
+      ) {
+        res.setHeader(
+          "Retry-After",
+          String((err as { retryAfterSeconds: number }).retryAfterSeconds),
+        );
+      }
       const body: Record<string, unknown> = { error: err.message };
       if (err.details !== undefined) {
         body.details = err.details;

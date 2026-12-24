@@ -701,6 +701,359 @@ describe("WebSocket match event hub, replay, and recovery", () => {
     client.ws.close();
   });
 
+  it("bounds Redis reconnect DB recovery concurrency to 2, coalesces duplicate triggers, and handles queued disconnects", async () => {
+    let activeCalls = 0;
+    let peakConcurrent = 0;
+    const meteredPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "ball") {
+          return new Proxy(target.ball, {
+            get(ballTarget, ballProp) {
+              if (ballProp === "findMany") {
+                return async (...args: Parameters<typeof target.ball.findMany>) => {
+                  activeCalls += 1;
+                  if (activeCalls > peakConcurrent) peakConcurrent = activeCalls;
+                  try {
+                    await new Promise((r) => setTimeout(r, 25));
+                    return await target.ball.findMany(...args);
+                  } finally {
+                    activeCalls -= 1;
+                  }
+                };
+              }
+              return Reflect.get(ballTarget, ballProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    const activeHub = await startServer({}, meteredPrisma);
+    const clients = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    peakConcurrent = 0;
+
+    // Commit a missed ball while Redis pub/sub did not publish it.
+    await appendNextBall(ctx.prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+
+    // Trigger two overlapping reconnect notifications AND disconnect one queued client immediately.
+    const reconnectPromise = Promise.all([
+      activeHub.handleRedisReconnect(),
+      activeHub.handleRedisReconnect(),
+    ]);
+    clients[5]!.ws.close();
+    await reconnectPromise;
+
+    const remaining = clients.slice(0, 5);
+    const results = await Promise.all(remaining.map((c) => c.waitForCount(1, 5_000)));
+    for (const msgs of results) {
+      expect(msgs.map((m) => m.seq)).toEqual([1]);
+    }
+    expect(peakConcurrent).toBeGreaterThanOrEqual(1);
+    expect(peakConcurrent).toBeLessThanOrEqual(2);
+
+    await new Promise((r) => setTimeout(r, 80));
+    for (const c of remaining) {
+      expect(c.messages).toHaveLength(1);
+      c.ws.close();
+    }
+  });
+
+  it("skips redundant match existence checks on pages 2+ during multi-page WebSocket replay", async () => {
+    const total = 305;
+    await ctx.prisma.ball.createMany({
+      data: Array.from({ length: total }, (_, idx) => {
+        const seq = idx + 1;
+        return {
+          matchId: "demo",
+          seq,
+          cycle: Math.floor(idx / 120) + 1,
+          innings: 1,
+          over: Math.floor(idx / 6),
+          ball: (idx % 6) + 1,
+          battingTeam: "India",
+          bowlingTeam: "Australia",
+          batter: "Batter A",
+          bowler: "Bowler B",
+          runs: 1,
+          wideRuns: 0,
+          noBallRuns: 0,
+          byeRuns: 0,
+          legByeRuns: 0,
+          penaltyRuns: 0,
+          extras: 0,
+          totalRuns: 1,
+          wicket: false,
+          legalBall: true,
+        };
+      }),
+    });
+    await ctx.prisma.match.update({
+      where: { id: "demo" },
+      data: { nextSeq: total + 1, cycle: 3 },
+    });
+
+    let matchFindCalls = 0;
+    let ballFindCalls = 0;
+    const countedPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "match") {
+          return new Proxy(target.match, {
+            get(matchTarget, matchProp) {
+              if (matchProp === "findUnique") {
+                return (...args: Parameters<typeof target.match.findUnique>) => {
+                  matchFindCalls += 1;
+                  return target.match.findUnique(...args);
+                };
+              }
+              return Reflect.get(matchTarget, matchProp);
+            },
+          });
+        }
+        if (prop === "ball") {
+          return new Proxy(target.ball, {
+            get(ballTarget, ballProp) {
+              if (ballProp === "findMany") {
+                return (...args: Parameters<typeof target.ball.findMany>) => {
+                  ballFindCalls += 1;
+                  return target.ball.findMany(...args);
+                };
+              }
+              return Reflect.get(ballTarget, ballProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    await startServer({}, countedPrisma);
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const received = await client.waitForCount(total, 10_000);
+    expect(received.map((b) => b.seq)).toEqual(
+      Array.from({ length: total }, (_, i) => i + 1),
+    );
+    // 2 DB ball pages, yet match.findUnique ran only 2 times total:
+    // 1 during handleUpgrade + 1 on replay page 1 (skipped on page 2).
+    expect(ballFindCalls).toBe(2);
+    expect(matchFindCalls).toBe(2);
+    client.ws.close();
+  });
+
+  it("closes with 1013 for transient SUBSCRIPTION_UNAVAILABLE and preserves 1008 for MATCH_NOT_FOUND during replay", async () => {
+    // 1) Transient Redis subscribe failure -> 1013 (Try Again Later)
+    const failingSub = new Proxy(redisSub, {
+      get(target, prop) {
+        if (prop === "subscribe") {
+          return () => Promise.reject(new Error("Redis temporarily unavailable"));
+        }
+        const val = Reflect.get(target, prop);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    }) as typeof redisSub;
+
+    const app = createApp(ctx);
+    server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+    port = addr.port;
+    hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub: failingSub,
+      heartbeatIntervalMs: 0,
+    });
+
+    const subFailClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const subFailClose = await subFailClient.waitForClose();
+    expect(subFailClose.code).toBe(1013);
+    expect(subFailClient.messages[0]).toMatchObject({
+      type: "error",
+      code: "SUBSCRIPTION_UNAVAILABLE",
+    });
+
+    await hub.close();
+    hub = null;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
+    // 2) Match disappears between upgrade check and replay page 1 -> 1008 (policy)
+    let findCalls = 0;
+    const vanishPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "match") {
+          return new Proxy(target.match, {
+            get(matchTarget, matchProp) {
+              if (matchProp === "findUnique") {
+                return (...args: Parameters<typeof target.match.findUnique>) => {
+                  findCalls += 1;
+                  if (findCalls >= 2) return Promise.resolve(null);
+                  return target.match.findUnique(...args);
+                };
+              }
+              return Reflect.get(matchTarget, matchProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    await startServer({}, vanishPrisma);
+    const vanishedClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const vanishedClose = await vanishedClient.waitForClose();
+    expect(vanishedClose.code).toBe(1008);
+    expect(vanishedClient.messages[0]).toMatchObject({
+      type: "error",
+      code: "MATCH_NOT_FOUND",
+    });
+  });
+
+  it("queues one coalesced follow-up recovery when Redis reconnects during an in-flight DB replay", async () => {
+    const b1 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+
+    let resolveFirstReplayEntered!: () => void;
+    const firstReplayEntered = new Promise<void>((res) => {
+      resolveFirstReplayEntered = res;
+    });
+    let releaseFirstReplay!: () => void;
+    const firstReplayGate = new Promise<void>((res) => {
+      releaseFirstReplay = res;
+    });
+
+    let findManyCalls = 0;
+    const controlledPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "ball") {
+          return new Proxy(target.ball, {
+            get(ballTarget, ballProp) {
+              if (ballProp === "findMany") {
+                return async (...args: Parameters<typeof target.ball.findMany>) => {
+                  findManyCalls += 1;
+                  const rows = await target.ball.findMany(...args);
+                  if (findManyCalls === 1) {
+                    // Snapshot already read ONLY ball 1; pause right before completing replay.
+                    resolveFirstReplayEntered();
+                    await firstReplayGate;
+                  }
+                  return rows;
+                };
+              }
+              return Reflect.get(ballTarget, ballProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    const activeHub = await startServer({}, controlledPrisma);
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+
+    // Wait deterministically until replay #1 has read [ball 1] and is paused with replayInFlight = true.
+    await firstReplayEntered;
+
+    // Commit ball 2 during the simulated outage (NOT published to Redis) and fire TWO reconnect notifications.
+    const b2 = await appendNextBall(ctx.prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      rng: () => 0.1,
+    });
+    expect(b1.ball.seq).toBe(1);
+    expect(b2.ball.seq).toBe(2);
+
+    await activeHub.handleRedisReconnect();
+    await activeHub.handleRedisReconnect();
+
+    // Release replay #1 -> it finishes delivering ball 1, then triggers EXACTLY ONE coalesced follow-up for ball 2.
+    releaseFirstReplay();
+
+    const msgs = await client.waitForCount(2, 5_000);
+    expect(msgs.map((m) => m.seq)).toEqual([1, 2]);
+    // Both reconnect notifications coalesced into a single follow-up query (1 initial + 1 follow-up).
+    expect(findManyCalls).toBe(2);
+
+    // Client cleanly left both queued and replay-in-flight states and has no duplicates.
+    const internalState = activeHub as unknown as {
+      rooms: Map<string, Set<{ stream: { replayInFlight: boolean }; needsReconnectRecovery: boolean }>>;
+      queuedForRecovery: Set<unknown>;
+      recoveryQueue: unknown[];
+    };
+    const internalClient = Array.from(internalState.rooms.get("demo") ?? [])[0];
+    expect(internalClient?.stream.replayInFlight).toBe(false);
+    expect(internalClient?.needsReconnectRecovery).toBe(false);
+    expect(internalState.queuedForRecovery.size).toBe(0);
+    expect(internalState.recoveryQueue).toHaveLength(0);
+    expect(client.messages.map((m) => m.seq)).toEqual([1, 2]);
+
+    // Verify disconnecting before a follow-up runs prevents the follow-up from executing.
+    client.ws.close();
+    await client.waitForClose(5_000);
+    await activeHub.close();
+    hub = null;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
+    let resolveSecondEntered!: () => void;
+    const secondEntered = new Promise<void>((res) => {
+      resolveSecondEntered = res;
+    });
+    let releaseSecondGate!: () => void;
+    const secondGate = new Promise<void>((res) => {
+      releaseSecondGate = res;
+    });
+
+    let disconnectTestCalls = 0;
+    const disconnectPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "ball") {
+          return new Proxy(target.ball, {
+            get(ballTarget, ballProp) {
+              if (ballProp === "findMany") {
+                return async (...args: Parameters<typeof target.ball.findMany>) => {
+                  disconnectTestCalls += 1;
+                  const rows = await target.ball.findMany(...args);
+                  if (disconnectTestCalls === 1) {
+                    resolveSecondEntered();
+                    await secondGate;
+                  }
+                  return rows;
+                };
+              }
+              return Reflect.get(ballTarget, ballProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    const disconnectHub = await startServer({}, disconnectPrisma);
+    const client2 = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await secondEntered;
+
+    await disconnectHub.handleRedisReconnect();
+    const closedPromise = client2.waitForClose(5_000);
+    client2.ws.close();
+    await closedPromise;
+
+    releaseSecondGate();
+    await new Promise<void>((res) => setImmediate(res));
+    await new Promise<void>((res) => setImmediate(res));
+
+    // No follow-up DB query ran for the disconnected client.
+    expect(disconnectTestCalls).toBe(1);
+    expect(disconnectHub.getActiveClientCount("demo")).toBe(0);
+  });
+
   it("closes active clients cleanly on server shutdown", async () => {
     const activeHub = await startServer();
     const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);

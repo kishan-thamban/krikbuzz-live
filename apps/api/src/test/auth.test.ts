@@ -328,4 +328,110 @@ describe("authentication, RBAC, rate limiting, and API hardening", () => {
     expect(notFound.body).toEqual({ error: "Not found" });
     expect("stack" in notFound.body).toBe(false);
   });
+
+  it("returns 503 + Retry-After: 10 when Redis is unavailable or rejects during rate limiting without leaking details or misclassifying DB errors", async () => {
+    const secretLeak = "redis://admin:super-secret@internal-host:6379/0";
+
+    // 1) Closed Redis client -> 503 on signup, login, ask, and chat
+    const closedRedis = new Proxy(ctx.redis, {
+      get(target, prop) {
+        if (prop === "status") return "close";
+        if (prop === "eval" || prop === "get" || prop === "ttl" || prop === "del") {
+          return () => Promise.reject(new Error(`should not be called: ${secretLeak}`));
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.redis;
+    const closedApp = createApp({ ...ctx, redis: closedRedis });
+
+    for (const [method, path, body] of [
+      ["post", "/api/auth/signup", { email: "u1@example.com", password: "StrongPassword1!", name: "User" }],
+      ["post", "/api/auth/login", { email: "u1@example.com", password: "StrongPassword1!" }],
+      ["post", "/api/matches/demo/ask", { question: "What is the score?" }],
+    ] as const) {
+      const res = await request(closedApp)[method](path).send(body);
+      expect(res.status).toBe(503);
+      expect(res.headers["retry-after"]).toBe("10");
+      expect(res.body).toEqual({
+        error: "Service temporarily unavailable. Please try again shortly.",
+      });
+      expect(JSON.stringify(res.body)).not.toContain("super-secret");
+      expect(JSON.stringify(res.body)).not.toContain("internal-host");
+      expect("stack" in res.body).toBe(false);
+    }
+
+    // Authenticated chat POST also fails closed with 503 (never 500 or bypass)
+    const fan = await ctx.prisma.user.create({
+      data: {
+        email: "chatfan@example.com",
+        name: "Chat Fan",
+        passwordHash: await hashPassword("Password123!"),
+        role: UserRole.FAN,
+      },
+    });
+    await ctx.prisma.match.upsert({
+      where: { id: "demo" },
+      create: { id: "demo", name: "Demo", teamA: "India", teamB: "Australia", oversLimit: 20, nextSeq: 1, cycle: 1 },
+      update: {},
+    });
+    const fanToken = createJwtHelpers(ctx.env).signAccessToken({ sub: fan.id, role: "fan" });
+
+    const chatClosed = await request(closedApp)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Hello!" });
+    expect(chatClosed.status).toBe(503);
+    expect(chatClosed.headers["retry-after"]).toBe("10");
+    expect(chatClosed.body).toEqual({
+      error: "Service temporarily unavailable. Please try again shortly.",
+    });
+
+    // 2) Command rejection while status appears ready -> 503 without leaking error text
+    const rejectingRedis = new Proxy(ctx.redis, {
+      get(target, prop) {
+        if (prop === "status") return "ready";
+        if (prop === "eval" || prop === "get" || prop === "ttl" || prop === "del") {
+          return () => Promise.reject(new Error(`ECONNREFUSED ${secretLeak}`));
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.redis;
+    const rejectingApp = createApp({ ...ctx, redis: rejectingRedis });
+
+    const rejRes = await request(rejectingApp).post("/api/auth/signup").send({
+      email: "u2@example.com",
+      password: "StrongPassword1!",
+      name: "User Two",
+    });
+    expect(rejRes.status).toBe(503);
+    expect(rejRes.headers["retry-after"]).toBe("10");
+    expect(JSON.stringify(rejRes.body)).not.toContain("ECONNREFUSED");
+    expect(JSON.stringify(rejRes.body)).not.toContain("super-secret");
+
+    // 3) Unrelated database error is NOT misclassified as 503 (remains 500)
+    const failingPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "user") {
+          return new Proxy(target.user, {
+            get(userTarget, userProp) {
+              if (userProp === "create") {
+                return () => Promise.reject(new Error("Unexpected database disk error"));
+              }
+              return Reflect.get(userTarget, userProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+    const dbErrApp = createApp({ ...ctx, prisma: failingPrisma });
+
+    const dbErrRes = await request(dbErrApp).post("/api/auth/signup").send({
+      email: "u3@example.com",
+      password: "StrongPassword1!",
+      name: "User Three",
+    });
+    expect(dbErrRes.status).toBe(500);
+    expect(dbErrRes.body).toEqual({ error: "Internal server error" });
+  });
 });
