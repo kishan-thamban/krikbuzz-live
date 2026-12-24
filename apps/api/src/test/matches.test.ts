@@ -272,5 +272,68 @@ describe("match APIs, scoring, sequencing, and rollback", () => {
     });
     expect(allBalls).toHaveLength(9);
     expect(allBalls.map((b) => b.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    // Current-cycle filter returns only cycle 2 (not historical cycle 1 balls).
+    const app = createApp(ctx);
+    const cycle2Only = await request(app).get("/api/matches/demo/balls?since=0&cycle=2");
+    expect(cycle2Only.status).toBe(200);
+    expect(cycle2Only.body.balls.map((b: { seq: number }) => b.seq)).toEqual([9]);
+    expect(cycle2Only.body.hasMore).toBe(false);
+    expect(cycle2Only.body.nextSince).toBe(9);
+
+    // Cycle 1 filter returns only historical cycle 1 balls.
+    const cycle1Only = await request(app).get("/api/matches/demo/balls?since=0&cycle=1");
+    expect(cycle1Only.status).toBe(200);
+    expect(cycle1Only.body.balls.map((b: { seq: number }) => b.seq)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
+    expect(cycle1Only.body.hasMore).toBe(false);
+    expect(cycle1Only.body.nextSince).toBe(8);
+  });
+
+  it("supports bounded cursor pagination and rejects invalid limit/cycle cursors", async () => {
+    const app = createApp(ctx);
+    for (let i = 0; i < 5; i++) {
+      const res = await request(app)
+        .post("/api/matches/demo/simulate")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ runs: i % 4 });
+      expect(res.status).toBe(201);
+    }
+
+    const page1 = await request(app).get("/api/matches/demo/balls?since=0&limit=2");
+    expect(page1.status).toBe(200);
+    expect(page1.body.balls.map((b: { seq: number }) => b.seq)).toEqual([1, 2]);
+    expect(page1.body.hasMore).toBe(true);
+    expect(page1.body.nextSince).toBe(2);
+
+    const page2 = await request(app).get(
+      `/api/matches/demo/balls?since=${page1.body.nextSince}&limit=2`,
+    );
+    expect(page2.status).toBe(200);
+    expect(page2.body.balls.map((b: { seq: number }) => b.seq)).toEqual([3, 4]);
+    expect(page2.body.hasMore).toBe(true);
+    expect(page2.body.nextSince).toBe(4);
+
+    const page3 = await request(app).get(
+      `/api/matches/demo/balls?since=${page2.body.nextSince}&limit=2`,
+    );
+    expect(page3.status).toBe(200);
+    expect(page3.body.balls.map((b: { seq: number }) => b.seq)).toEqual([5]);
+    expect(page3.body.hasMore).toBe(false);
+    expect(page3.body.nextSince).toBe(5);
+
+    const empty = await request(app).get("/api/matches/demo/balls?since=5&limit=2");
+    expect(empty.status).toBe(200);
+    expect(empty.body.balls).toEqual([]);
+    expect(empty.body.hasMore).toBe(false);
+    expect(empty.body.nextSince).toBe(5);
+
+    // Invalid pagination/cycle query params
+    expect((await request(app).get("/api/matches/demo/balls?limit=0")).status).toBe(400);
+    expect((await request(app).get("/api/matches/demo/balls?limit=501")).status).toBe(400);
+    expect((await request(app).get("/api/matches/demo/balls?limit=abc")).status).toBe(400);
+    expect((await request(app).get("/api/matches/demo/balls?cycle=0")).status).toBe(400);
+    expect((await request(app).get("/api/matches/demo/balls?cycle=abc")).status).toBe(400);
   });
 });

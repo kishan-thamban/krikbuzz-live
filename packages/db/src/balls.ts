@@ -1,9 +1,11 @@
 import {
   dbToMatchStatus,
+  DEFAULT_BALLS_PAGE_SIZE,
   deriveMatchState,
   finalizeAndValidateDelivery,
   generateSimulatedDelivery,
   getBallEventKey,
+  MAX_BALLS_PAGE_SIZE,
   OUTBOX_EVENT_TYPES,
   type BallEvent,
   type DeliveryDraft,
@@ -148,24 +150,61 @@ export async function getMatchWithScore(
   return toMatchScoreboardView(match, state);
 }
 
+export interface ListBallsOptions {
+  /** Page size capped to MAX_BALLS_PAGE_SIZE (defaults to DEFAULT_BALLS_PAGE_SIZE). */
+  limit?: number;
+  /** Optional cycle filter so initial match loads avoid fetching all historical demo cycles. */
+  cycle?: number;
+}
+
+export interface ListBallsResult {
+  exists: boolean;
+  balls: BallEvent[];
+  hasMore: boolean;
+  nextSince: number;
+}
+
 export async function listBallsSince(
   prisma: PrismaClient,
   matchId: string,
   sinceSeq: number,
-): Promise<{ exists: boolean; balls: BallEvent[] }> {
+  options: ListBallsOptions = {},
+): Promise<ListBallsResult> {
+  const safeSince = Math.max(0, Math.floor(sinceSeq));
+  const safeLimit = Math.min(
+    MAX_BALLS_PAGE_SIZE,
+    Math.max(1, Math.floor(options.limit ?? DEFAULT_BALLS_PAGE_SIZE)),
+  );
+
   const match = await prisma.match.findUnique({
     where: { id: matchId },
     select: { id: true },
   });
   if (!match) {
-    return { exists: false, balls: [] };
+    return { exists: false, balls: [], hasMore: false, nextSince: safeSince };
   }
 
   const rows = await prisma.ball.findMany({
-    where: { matchId, seq: { gt: sinceSeq } },
+    where: {
+      matchId,
+      seq: { gt: safeSince },
+      ...(options.cycle !== undefined ? { cycle: options.cycle } : {}),
+    },
     orderBy: { seq: "asc" },
+    take: safeLimit + 1,
   });
-  return { exists: true, balls: rows.map(toBallEvent) };
+
+  const hasMore = rows.length > safeLimit;
+  const page = hasMore ? rows.slice(0, safeLimit) : rows;
+  const lastRow = page.length > 0 ? page[page.length - 1] : undefined;
+  const nextSince = lastRow ? lastRow.seq : safeSince;
+
+  return {
+    exists: true,
+    balls: page.map(toBallEvent),
+    hasMore,
+    nextSince,
+  };
 }
 
 export class MatchNotFoundError extends Error {

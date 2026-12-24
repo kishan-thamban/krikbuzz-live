@@ -9,9 +9,9 @@ import {
   type PrismaClient,
 } from "@krikbuzz/db";
 import {
+  ballsQuerySchema,
   matchIdParamSchema,
   simulateRequestSchema,
-  sinceQuerySchema,
   type DeliveryDraft,
   type SimulateRequest,
 } from "@krikbuzz/shared";
@@ -79,18 +79,19 @@ export function createMatchesRouter(deps: {
   router.get("/api/matches/:id/balls", async (req, res, next) => {
     try {
       const matchId = parseMatchId(req.params["id"]);
-      const rawSince = req.query["since"];
-      const parsedSince = sinceQuerySchema.safeParse(
-        rawSince === undefined ? {} : { since: rawSince },
-      );
+      const parsedQuery = ballsQuerySchema.safeParse({
+        ...(req.query["since"] !== undefined ? { since: req.query["since"] } : {}),
+        ...(req.query["limit"] !== undefined ? { limit: req.query["limit"] } : {}),
+        ...(req.query["cycle"] !== undefined ? { cycle: req.query["cycle"] } : {}),
+      });
 
-      if (!parsedSince.success) {
-        const details = parsedSince.error.issues.map((issue) => ({
+      if (!parsedQuery.success) {
+        const details = parsedQuery.error.issues.map((issue) => ({
           path: issue.path.join("."),
           message: issue.message,
         }));
         next(
-          new AppError(400, "Invalid query parameter 'since'", "VALIDATION_ERROR", details),
+          new AppError(400, "Invalid query parameters for balls", "VALIDATION_ERROR", details),
         );
         return;
       }
@@ -98,14 +99,22 @@ export function createMatchesRouter(deps: {
       const result = await listBallsSince(
         deps.prisma,
         matchId,
-        parsedSince.data.since,
+        parsedQuery.data.since,
+        {
+          limit: parsedQuery.data.limit,
+          cycle: parsedQuery.data.cycle,
+        },
       );
       if (!result.exists) {
         next(new AppError(404, "Match not found", "MATCH_NOT_FOUND"));
         return;
       }
 
-      res.status(200).json({ balls: result.balls });
+      res.status(200).json({
+        balls: result.balls,
+        hasMore: result.hasMore,
+        nextSince: result.nextSince,
+      });
     } catch (err) {
       next(err);
     }

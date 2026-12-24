@@ -411,4 +411,185 @@ describe("MatchSocketClient", () => {
 
     client.disconnect();
   });
+
+  it("handles REPLAY_LIMIT_REACHED without emitting onError and reconnects using getLastBallSeq() (never trusting nextSince)", () => {
+    let lastBallSeq = 300;
+    const onError = vi.fn();
+    const statuses: string[] = [];
+
+    const client = new MatchSocketClient("demo", {
+      getLastBallSeq: () => lastBallSeq,
+      onStatusChange: (s) => statuses.push(s),
+      onBall: (e) => {
+        if (e.seq > lastBallSeq) lastBallSeq = e.seq;
+      },
+      onCommentary: vi.fn(),
+      onChat: vi.fn(),
+      onLeaderboard: vi.fn(),
+      onError,
+    });
+
+    client.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.simulateOpen();
+
+    // Server sends REPLAY_LIMIT_REACHED with an inflated nextSince=999999 and closes
+    ws1.simulateMessage({
+      type: "error",
+      code: "REPLAY_LIMIT_REACHED",
+      message: "Replay page limit reached. Reconnect from last received seq.",
+      nextSince: 999999,
+    });
+    ws1.simulateClose();
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(statuses[statuses.length - 1]).toBe("reconnecting");
+    expect(lastBallSeq).toBe(300);
+
+    vi.advanceTimersByTime(800);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    // Must reconnect from client's delivered cursor (300), NOT server's nextSince (999999)
+    expect(FakeWebSocket.instances[1]!.url).toContain("since=300");
+
+    // Malformed nextSince is also handled safely without errors
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateMessage({
+      type: "error",
+      code: "REPLAY_LIMIT_REACHED",
+      message: "Replay page limit reached.",
+      nextSince: "not-a-number",
+    });
+    ws2.simulateClose();
+    expect(onError).not.toHaveBeenCalled();
+    expect(lastBallSeq).toBe(300);
+
+    client.disconnect();
+  });
+
+  it("backs off on repeated REPLAY_LIMIT_REACHED closures with no cursor progress and resets when a ball advances the cursor", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    let lastBallSeq = 300;
+    const onError = vi.fn();
+
+    const client = new MatchSocketClient(
+      "demo",
+      {
+        getLastBallSeq: () => lastBallSeq,
+        onStatusChange: vi.fn(),
+        onBall: (e) => {
+          if (e.seq > lastBallSeq) lastBallSeq = e.seq;
+        },
+        onCommentary: vi.fn(),
+        onChat: vi.fn(),
+        onLeaderboard: vi.fn(),
+        onError,
+      },
+      { maxBackoffMs: 4_000 },
+    );
+
+    client.connect();
+
+    // 1st REPLAY_LIMIT_REACHED at cursor=300 -> base delay 500ms (attempt 0)
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateMessage({ type: "error", code: "REPLAY_LIMIT_REACHED", message: "limit", nextSince: 300 });
+    ws1.simulateClose();
+    vi.advanceTimersByTime(499);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    // 2nd REPLAY_LIMIT_REACHED with NO progress at cursor=300 -> 1000ms (attempt 1)
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateMessage({ type: "error", code: "REPLAY_LIMIT_REACHED", message: "limit", nextSince: 300 });
+    ws2.simulateClose();
+    vi.advanceTimersByTime(999);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+
+    // 3rd REPLAY_LIMIT_REACHED with NO progress at cursor=300 -> 2000ms (attempt 2)
+    const ws3 = FakeWebSocket.instances[2]!;
+    ws3.simulateOpen();
+    ws3.simulateMessage({ type: "error", code: "REPLAY_LIMIT_REACHED", message: "limit", nextSince: 300 });
+    ws3.simulateClose();
+    vi.advanceTimersByTime(1999);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(4);
+
+    // Actual ball delivery advances cursor to 301 -> resets no-progress tracking!
+    const ws4 = FakeWebSocket.instances[3]!;
+    ws4.simulateOpen();
+    ws4.simulateMessage({
+      type: "ball",
+      eventId: "ball:demo:301",
+      id: "ball-301",
+      matchId: "demo",
+      seq: 301,
+      cycle: 1,
+      innings: 1,
+      over: 50,
+      ball: 1,
+      battingTeam: "India",
+      bowlingTeam: "Australia",
+      batter: "A. Sharma",
+      bowler: "K. Singh",
+      runs: 1,
+      wideRuns: 0,
+      noBallRuns: 0,
+      byeRuns: 0,
+      legByeRuns: 0,
+      penaltyRuns: 0,
+      extras: 0,
+      totalRuns: 1,
+      wicket: false,
+      legalBall: true,
+      timestamp: "2026-12-24T05:00:00.000Z",
+    });
+    expect(lastBallSeq).toBe(301);
+
+    // Next REPLAY_LIMIT_REACHED at cursor=301 starts fresh at 500ms (reset!)
+    ws4.simulateMessage({ type: "error", code: "REPLAY_LIMIT_REACHED", message: "limit", nextSince: 301 });
+    ws4.simulateClose();
+    vi.advanceTimersByTime(499);
+    expect(FakeWebSocket.instances).toHaveLength(4);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(5);
+    expect(FakeWebSocket.instances[4]!.url).toContain("since=301");
+    expect(onError).not.toHaveBeenCalled();
+
+    client.disconnect();
+    vi.restoreAllMocks();
+  });
+
+  it("still forwards ordinary server error codes to onError", () => {
+    const onError = vi.fn();
+    const client = new MatchSocketClient("demo", {
+      getLastBallSeq: () => 2,
+      onStatusChange: vi.fn(),
+      onBall: vi.fn(),
+      onCommentary: vi.fn(),
+      onChat: vi.fn(),
+      onLeaderboard: vi.fn(),
+      onError,
+    });
+
+    client.connect();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateMessage({
+      type: "error",
+      code: "REPLAY_FAILED",
+      message: "Unable to replay missed events. Please reconnect.",
+    });
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(
+      "Unable to replay missed events. Please reconnect.",
+    );
+    client.disconnect();
+  });
 });

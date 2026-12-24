@@ -20,6 +20,7 @@ interface ReceivedWsMsg {
   eventId?: string;
   code?: string;
   message?: string;
+  nextSince?: number;
 }
 
 function openWs(url: string): Promise<{
@@ -506,6 +507,198 @@ describe("WebSocket match event hub, replay, and recovery", () => {
     await expectUpgradeRejected(`ws://127.0.0.1:${port}/ws?matchId=demo&since=abc`, 400);
     await expectUpgradeRejected(`ws://127.0.0.1:${port}/ws?matchId=nonexistent&since=0`, 404);
     await expectUpgradeRejected(`ws://127.0.0.1:${port}/wrong-path?matchId=demo`, 404);
+  });
+
+  it("replays >300 missed balls across bounded pages in strict seq order without duplicates", async () => {
+    const total = 305;
+    await ctx.prisma.ball.createMany({
+      data: Array.from({ length: total }, (_, idx) => {
+        const seq = idx + 1;
+        const over = Math.floor(idx / 6);
+        const ball = (idx % 6) + 1;
+        return {
+          matchId: "demo",
+          seq,
+          cycle: Math.floor(idx / 120) + 1,
+          innings: 1,
+          over,
+          ball,
+          battingTeam: "India",
+          bowlingTeam: "Australia",
+          batter: "Batter A",
+          bowler: "Bowler B",
+          runs: 1,
+          wideRuns: 0,
+          noBallRuns: 0,
+          byeRuns: 0,
+          legByeRuns: 0,
+          penaltyRuns: 0,
+          extras: 0,
+          totalRuns: 1,
+          wicket: false,
+          legalBall: true,
+        };
+      }),
+    });
+    await ctx.prisma.match.update({
+      where: { id: "demo" },
+      data: { nextSeq: total + 1, cycle: 3 },
+    });
+
+    await startServer();
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const received = await client.waitForCount(total, 10_000);
+    expect(received.map((b) => b.seq)).toEqual(
+      Array.from({ length: total }, (_, i) => i + 1),
+    );
+  });
+
+  it("enforces maxReplayPages with REPLAY_LIMIT_REACHED and completes cleanly on reconnect from nextSince", async () => {
+    const total = 305;
+    await ctx.prisma.ball.createMany({
+      data: Array.from({ length: total }, (_, idx) => {
+        const seq = idx + 1;
+        const over = Math.floor(idx / 6);
+        const ball = (idx % 6) + 1;
+        return {
+          matchId: "demo",
+          seq,
+          cycle: Math.floor(idx / 120) + 1,
+          innings: 1,
+          over,
+          ball,
+          battingTeam: "India",
+          bowlingTeam: "Australia",
+          batter: "Batter A",
+          bowler: "Bowler B",
+          runs: 1,
+          wideRuns: 0,
+          noBallRuns: 0,
+          byeRuns: 0,
+          legByeRuns: 0,
+          penaltyRuns: 0,
+          extras: 0,
+          totalRuns: 1,
+          wicket: false,
+          legalBall: true,
+        };
+      }),
+    });
+    await ctx.prisma.match.update({
+      where: { id: "demo" },
+      data: { nextSeq: total + 1, cycle: 3 },
+    });
+
+    await startServer({ maxReplayPages: 1 });
+
+    // First pass delivers exactly one 300-ball page, then closes with 1013 + nextSince: 300
+    const first = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const firstMsgs = await first.waitForCount(301, 10_000);
+    const firstClosed = await first.waitForClose(5_000);
+
+    const firstBalls = firstMsgs.slice(0, 300);
+    expect(firstBalls.map((b) => b.seq)).toEqual(
+      Array.from({ length: 300 }, (_, i) => i + 1),
+    );
+    expect(firstMsgs[300]).toMatchObject({
+      type: "error",
+      code: "REPLAY_LIMIT_REACHED",
+      nextSince: 300,
+    });
+    expect(firstClosed.code).toBe(1013);
+
+    // Second pass resumes strictly from nextSince=300 and finishes remaining 5 balls with no gaps or duplicates
+    const second = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=300`);
+    const secondMsgs = await second.waitForCount(5, 5_000);
+    expect(secondMsgs.map((b) => b.seq)).toEqual([301, 302, 303, 304, 305]);
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(second.ws.readyState).toBe(WebSocket.OPEN);
+    expect(second.messages).toHaveLength(5);
+    second.ws.close();
+  });
+
+  it("delivers a live Redis ball published during paged (>300) replay without gaps or duplicates", async () => {
+    const total = 305;
+    await ctx.prisma.ball.createMany({
+      data: Array.from({ length: total }, (_, idx) => {
+        const seq = idx + 1;
+        const over = Math.floor(idx / 6);
+        const ball = (idx % 6) + 1;
+        return {
+          matchId: "demo",
+          seq,
+          cycle: Math.floor(idx / 120) + 1,
+          innings: 1,
+          over,
+          ball,
+          battingTeam: "India",
+          bowlingTeam: "Australia",
+          batter: "Batter A",
+          bowler: "Bowler B",
+          runs: 1,
+          wideRuns: 0,
+          noBallRuns: 0,
+          byeRuns: 0,
+          legByeRuns: 0,
+          penaltyRuns: 0,
+          extras: 0,
+          totalRuns: 1,
+          wicket: false,
+          legalBall: true,
+        };
+      }),
+    });
+    await ctx.prisma.match.update({
+      where: { id: "demo" },
+      data: { nextSeq: total + 1, cycle: 3 },
+    });
+
+    // Hook the second DB replay page so ball 306 is committed & published via Redis
+    // while replayInFlight === true and NOT present in page 2's DB result, proving
+    // buffered live handoff delivers [1..306] contiguously with zero duplicates.
+    let findManyCalls = 0;
+    let injected = false;
+    const hookedPrisma = new Proxy(ctx.prisma, {
+      get(target, prop) {
+        if (prop === "ball") {
+          return new Proxy(target.ball, {
+            get(ballTarget, ballProp) {
+              if (ballProp === "findMany") {
+                return async (...args: Parameters<typeof target.ball.findMany>) => {
+                  const rows = await target.ball.findMany(...args);
+                  findManyCalls += 1;
+                  if (findManyCalls === 2 && !injected) {
+                    injected = true;
+                    const b306 = await appendNextBall(ctx.prisma, {
+                      matchId: "demo",
+                      autoLoop: true,
+                      rng: () => 0.1,
+                    });
+                    await publishBall(ctx.redis, "demo", b306.ball);
+                    await new Promise((r) => setTimeout(r, 40));
+                  }
+                  return rows;
+                };
+              }
+              return Reflect.get(ballTarget, ballProp);
+            },
+          });
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.prisma;
+
+    await startServer({}, hookedPrisma);
+    const client = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    const received = await client.waitForCount(306, 10_000);
+    expect(received.map((b) => b.seq)).toEqual(
+      Array.from({ length: 306 }, (_, i) => i + 1),
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(client.messages).toHaveLength(306);
+    client.ws.close();
   });
 
   it("closes active clients cleanly on server shutdown", async () => {

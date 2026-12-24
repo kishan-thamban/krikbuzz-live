@@ -37,8 +37,17 @@ export const loginRequestSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
+export const DEFAULT_BALLS_PAGE_SIZE = 300;
+export const MAX_BALLS_PAGE_SIZE = 500;
+
 export const sinceQuerySchema = z.object({
   since: z.coerce.number().int().min(0).default(0),
+});
+
+export const ballsQuerySchema = z.object({
+  since: z.coerce.number().int().min(0).default(0),
+  limit: z.coerce.number().int().min(1).max(MAX_BALLS_PAGE_SIZE).optional(),
+  cycle: z.coerce.number().int().min(1).optional(),
 });
 
 export const wsQuerySchema = z.object({

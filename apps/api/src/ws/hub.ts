@@ -5,6 +5,7 @@ import {
   ballStreamEventSchema,
   chatStreamEventSchema,
   commentaryStreamEventSchema,
+  DEFAULT_BALLS_PAGE_SIZE,
   getBallEventKey,
   getChatEventKey,
   getCommentaryEventKey,
@@ -28,6 +29,7 @@ export interface MatchWebSocketHubOptions {
   maxBufferedAmountBytes?: number;
   maxPayloadBytes?: number;
   maxBufferSize?: number;
+  maxReplayPages?: number;
   gapRetryMs?: number;
   maxGapRetries?: number;
   onInvalidPayload?: (channel: string, reason: string) => void;
@@ -71,6 +73,7 @@ export class MatchWebSocketHub {
   protected readonly subscribedChannels = new Map<string, Promise<void>>();
   protected readonly maxBufferedAmountBytes: number;
   protected readonly maxBufferSize: number;
+  protected readonly maxReplayPages: number;
   protected readonly gapRetryMs: number;
   protected readonly maxGapRetries: number;
   protected readonly onInvalidPayload?: (channel: string, reason: string) => void;
@@ -98,6 +101,7 @@ export class MatchWebSocketHub {
     this.redisSub = options.redisSub;
     this.maxBufferedAmountBytes = options.maxBufferedAmountBytes ?? 1_048_576; // 1 MiB
     this.maxBufferSize = options.maxBufferSize ?? 500;
+    this.maxReplayPages = Math.max(1, options.maxReplayPages ?? 10); // 10 * 300 = 3,000 balls/pass
     this.gapRetryMs = options.gapRetryMs ?? 100;
     this.maxGapRetries = options.maxGapRetries ?? 10;
     this.onInvalidPayload = options.onInvalidPayload;
@@ -335,23 +339,66 @@ export class MatchWebSocketHub {
     client.stream.replayInFlight = true;
     client.stream.clearGapTimer();
 
-    let rows;
+    // Stream missed balls in bounded pages (and cap total pages per replay pass)
+    // so neither DB reads nor heap spikes are unbounded on long disconnections,
+    // while preserving strict ascending seq and forward progress across reconnects.
     try {
-      const result = await listBallsSince(
-        this.prisma,
-        client.matchId,
-        client.stream.lastSentSeq,
-      );
-      if (!result.exists) {
-        this.sendErrorAndClose(
-          client,
-          "MATCH_NOT_FOUND",
-          "Match no longer exists.",
-          1008,
-        );
-        return;
+      let cursor = client.stream.lastSentSeq;
+      let hasMore = true;
+      let pagesFetched = 0;
+
+      while (hasMore) {
+        if (client.stream.closed || this.closed) return;
+
+        if (pagesFetched >= this.maxReplayPages) {
+          // Do NOT advance cursor past undelivered balls and do NOT enter LIVE with a gap.
+          // Instruct the client to reconnect from `cursor` (its last delivered seq) so
+          // each reconnect makes strict forward progress of up to maxReplayPages * 300 balls.
+          this.sendErrorAndClose(
+            client,
+            "REPLAY_LIMIT_REACHED",
+            "Replay page limit reached. Reconnect from last received seq.",
+            1013,
+            { nextSince: cursor },
+          );
+          return;
+        }
+
+        const result = await listBallsSince(this.prisma, client.matchId, cursor, {
+          limit: DEFAULT_BALLS_PAGE_SIZE,
+        });
+        pagesFetched += 1;
+        if (!result.exists) {
+          this.sendErrorAndClose(
+            client,
+            "MATCH_NOT_FOUND",
+            "Match no longer exists.",
+            1008,
+          );
+          return;
+        }
+
+        if (client.stream.closed || this.closed) return;
+
+        for (const ball of result.balls) {
+          if (client.stream.hasSeen(ball.seq)) continue;
+          const event: BallStreamEvent = {
+            type: "ball",
+            eventId: getBallEventKey(ball.matchId, ball.seq),
+            ...ball,
+          };
+          if (!this.sendJsonToClient(client, event)) {
+            return;
+          }
+          client.stream.markSent(ball.seq);
+        }
+
+        if (result.balls.length === 0 || result.nextSince <= cursor) {
+          break;
+        }
+        cursor = result.nextSince;
+        hasMore = result.hasMore;
       }
-      rows = result.balls;
     } catch {
       this.sendErrorAndClose(
         client,
@@ -365,19 +412,6 @@ export class MatchWebSocketHub {
     }
 
     if (client.stream.closed || this.closed) return;
-
-    for (const ball of rows) {
-      if (client.stream.hasSeen(ball.seq)) continue;
-      const event: BallStreamEvent = {
-        type: "ball",
-        eventId: getBallEventKey(ball.matchId, ball.seq),
-        ...ball,
-      };
-      if (!this.sendJsonToClient(client, event)) {
-        return;
-      }
-      client.stream.markSent(ball.seq);
-    }
 
     if (isInitial || client.stream.bufferedCount > 0) {
       this.drainAndTransition(client);
@@ -615,9 +649,10 @@ export class MatchWebSocketHub {
     code: string,
     message: string,
     wsCloseCode: number,
+    extra?: Record<string, unknown>,
   ): void {
     if (client.socket.readyState === WebSocket.OPEN) {
-      client.socket.send(JSON.stringify({ type: "error", code, message }));
+      client.socket.send(JSON.stringify({ type: "error", code, message, ...extra }));
     }
     this.closeClient(client, wsCloseCode, message.slice(0, 120));
   }

@@ -53,12 +53,12 @@ function makeMatch(id: string, lastSeq = 1): MatchScoreboardView {
 
 const sampleMatch = makeMatch("demo", 1);
 
-function makeBall(seq: number, runs = 4, matchId = "demo"): BallEvent {
+function makeBall(seq: number, runs = 4, matchId = "demo", cycle = 1): BallEvent {
   return {
     id: `${matchId}-ball-${seq}`,
     matchId,
     seq,
-    cycle: 1,
+    cycle,
     innings: 1,
     over: Math.floor((seq - 1) / 6),
     ball: ((seq - 1) % 6) + 1,
@@ -149,9 +149,7 @@ describe("useMatchStream mobile recovery", () => {
       .spyOn(api, "getMatch")
       .mockRejectedValueOnce(new Error("Offline"))
       .mockResolvedValueOnce({ match: sampleMatch });
-    vi.spyOn(api, "getBalls")
-      .mockRejectedValueOnce(new Error("Offline"))
-      .mockResolvedValueOnce({ balls: [makeBall(1, 4)] });
+    vi.spyOn(api, "getBalls").mockResolvedValueOnce({ balls: [makeBall(1, 4)] });
     const chatSpy = vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
 
     const { result, unmount } = renderHook(() => useMatchStream("demo"));
@@ -222,8 +220,8 @@ describe("useMatchStream mobile recovery", () => {
     }
   });
 
-  it("uses exponential backoff (4s->8s->16s->30s) for failed fallback polling, avoids chat retries, and resets on success", async () => {
-    vi.spyOn(api, "getMatch").mockRejectedValue(new Error("API down"));
+  it("uses exponential backoff (4s->8s->16s->30s) for failed fallback polling, avoids wasted ball/chat retries, and resets on success", async () => {
+    const matchSpy = vi.spyOn(api, "getMatch").mockRejectedValue(new Error("API down"));
     const ballsSpy = vi.spyOn(api, "getBalls").mockRejectedValue(new Error("API down"));
     const chatSpy = vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
 
@@ -231,44 +229,47 @@ describe("useMatchStream mobile recovery", () => {
     await act(async () => {
       await flushMicrotasks();
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(1);
+    expect(matchSpy).toHaveBeenCalledTimes(1);
+    expect(ballsSpy).toHaveBeenCalledTimes(0);
     expect(chatSpy).toHaveBeenCalledTimes(0);
 
     // 1st failure -> next delay is 8s (2^1 * 4s), so nothing at 4s
     await act(async () => {
       await vi.advanceTimersByTimeAsync(4_000);
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(1);
+    expect(matchSpy).toHaveBeenCalledTimes(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(4_000);
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(2);
+    expect(matchSpy).toHaveBeenCalledTimes(2);
+    expect(ballsSpy).toHaveBeenCalledTimes(0);
     expect(chatSpy).toHaveBeenCalledTimes(0);
 
     // 2nd failure -> next delay is 16s
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(2);
+    expect(matchSpy).toHaveBeenCalledTimes(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(3);
+    expect(matchSpy).toHaveBeenCalledTimes(3);
 
     // 3rd failure -> capped at 30s (min(30s, 32s))
     await act(async () => {
       await vi.advanceTimersByTimeAsync(29_000);
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(3);
+    expect(matchSpy).toHaveBeenCalledTimes(3);
 
-    // Now API recovers on the 30s tick -> hydrates matchMeta + chat once and resets backoff to 4s
-    vi.spyOn(api, "getMatch").mockResolvedValueOnce({ match: sampleMatch });
+    // Now API recovers on the 30s tick -> hydrates matchMeta + balls + chat once and resets backoff to 4s
+    matchSpy.mockResolvedValueOnce({ match: sampleMatch });
     ballsSpy.mockResolvedValueOnce({ balls: [makeBall(1, 4)] });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
       await flushMicrotasks();
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(4);
+    expect(matchSpy).toHaveBeenCalledTimes(4);
+    expect(ballsSpy).toHaveBeenCalledTimes(1);
     expect(chatSpy).toHaveBeenCalledTimes(1);
     expect(result.current.matchMeta?.id).toBe("demo");
 
@@ -277,7 +278,7 @@ describe("useMatchStream mobile recovery", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(4_000);
     });
-    expect(ballsSpy).toHaveBeenCalledTimes(5);
+    expect(ballsSpy).toHaveBeenCalledTimes(2);
     unmount();
   });
 
@@ -444,6 +445,329 @@ describe("useMatchStream mobile recovery", () => {
       expect(staleTest.result.current.matchMeta?.id).toBe("other");
 
       staleTest.unmount();
+      unmount();
+    } finally {
+      if (origHidden) Object.defineProperty(document, "hidden", origHidden);
+      else Reflect.deleteProperty(document, "hidden");
+    }
+  });
+
+  it("scopes initial load to current cycle and paginates across multiple pages without duplicates", async () => {
+    const cycle2Match: MatchScoreboardView = { ...sampleMatch, cycle: 2, lastSeq: 12 };
+    vi.spyOn(api, "getMatch").mockResolvedValue({ match: cycle2Match });
+    vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+    const ballsSpy = vi
+      .spyOn(api, "getBalls")
+      .mockResolvedValueOnce({
+        balls: [makeBall(9, 1, "demo", 2), makeBall(10, 4, "demo", 2)],
+        hasMore: true,
+        nextSince: 10,
+      })
+      .mockResolvedValueOnce({
+        balls: [makeBall(10, 4, "demo", 2), makeBall(11, 2, "demo", 2)], // duplicate seq 10
+        hasMore: false,
+        nextSince: 11,
+      })
+      .mockResolvedValueOnce({
+        balls: [makeBall(12, 6, "demo", 2)],
+        hasMore: true,
+        nextSince: 12,
+      })
+      .mockResolvedValueOnce({
+        balls: [makeBall(13, 1, "demo", 3)], // cycle rollover during reconnect
+        hasMore: false,
+        nextSince: 13,
+      });
+
+    const { result, unmount } = renderHook(() => useMatchStream("demo"));
+    await act(async () => {
+      await flushMicrotasks(10);
+    });
+
+    // Initial load passed cycle: 2 and followed nextSince pagination
+    expect(ballsSpy).toHaveBeenNthCalledWith(1, "demo", 0, { limit: 300, cycle: 2 });
+    expect(ballsSpy).toHaveBeenNthCalledWith(2, "demo", 10, { limit: 300, cycle: 2 });
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual([9, 10, 11]);
+    expect(result.current.stream.lastBallSeq).toBe(11);
+
+    // Incremental catch-up (e.g., online recovery) omits cycle filter and spans cycle rollover
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await flushMicrotasks(10);
+    });
+    expect(ballsSpy).toHaveBeenNthCalledWith(3, "demo", 11, { limit: 300 });
+    expect(ballsSpy).toHaveBeenNthCalledWith(4, "demo", 12, { limit: 300 });
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual([9, 10, 11, 12, 13]);
+    expect(result.current.stream.lastBallSeq).toBe(13);
+    expect(result.current.derived?.activeCycle).toBe(3);
+
+    unmount();
+  });
+
+  it("defers opening WebSocket when initial current-cycle response is empty on a match with lastSeq > 0", async () => {
+    const getMatchSpy = vi
+      .spyOn(api, "getMatch")
+      .mockResolvedValueOnce({ match: { ...sampleMatch, cycle: 2, lastSeq: 15 } })
+      .mockResolvedValueOnce({ match: { ...sampleMatch, cycle: 2, lastSeq: 16 } });
+    const chatSpy = vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+    const ballsSpy = vi
+      .spyOn(api, "getBalls")
+      .mockResolvedValueOnce({ balls: [], hasMore: false, nextSince: 0 })
+      .mockResolvedValueOnce({
+        balls: [makeBall(16, 4, "demo", 2)],
+        hasMore: false,
+        nextSince: 16,
+      });
+
+    const { result, unmount } = renderHook(() => useMatchStream("demo"));
+    await act(async () => {
+      await flushMicrotasks(10);
+    });
+
+    // Must NOT invent/advance lastBallSeq and must NOT open /ws?since=0
+    expect(result.current.stream.lastBallSeq).toBe(0);
+    expect(result.current.matchMeta?.id).toBe("demo");
+    expect(result.current.error).toBeNull();
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(chatSpy).toHaveBeenCalledTimes(0);
+
+    // Backoff after empty-cycle retry is 8s (attempt=1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(getMatchSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+      await flushMicrotasks(10);
+    });
+    expect(getMatchSpy).toHaveBeenCalledTimes(2);
+    expect(ballsSpy).toHaveBeenNthCalledWith(2, "demo", 0, { limit: 300, cycle: 2 });
+    expect(result.current.stream.lastBallSeq).toBe(16);
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual([16]);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.instances[0]!.url).toContain("since=16");
+    expect(chatSpy).toHaveBeenCalledTimes(1);
+
+    unmount();
+  });
+
+  it("preserves successfully fetched pages when a later HTTP page fails and resumes from last committed seq", async () => {
+    vi.spyOn(api, "getMatch").mockResolvedValue({ match: { ...sampleMatch, lastSeq: 4 } });
+    const chatSpy = vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+    const ballsSpy = vi
+      .spyOn(api, "getBalls")
+      .mockResolvedValueOnce({
+        balls: [makeBall(1, 4), makeBall(2, 1)],
+        hasMore: true,
+        nextSince: 2,
+      })
+      .mockRejectedValueOnce(new Error("Page 2 timeout"))
+      .mockResolvedValueOnce({
+        balls: [makeBall(3, 6), makeBall(4, 0)],
+        hasMore: false,
+        nextSince: 4,
+      });
+
+    const { result, unmount } = renderHook(() => useMatchStream("demo"));
+    await act(async () => {
+      await flushMicrotasks(10);
+    });
+
+    // Page 1 must remain committed even though page 2 failed
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual([1, 2]);
+    expect(result.current.stream.lastBallSeq).toBe(2);
+    expect(result.current.matchMeta?.id).toBe("demo");
+    expect(chatSpy).toHaveBeenCalledTimes(1);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.instances[0]!.url).toContain("since=2");
+
+    // Subsequent recovery resumes unfiltered from seq 2 without duplicates or loss
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await flushMicrotasks(10);
+    });
+    expect(ballsSpy).toHaveBeenNthCalledWith(3, "demo", 2, { limit: 300 });
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual([1, 2, 3, 4]);
+    expect(result.current.stream.lastBallSeq).toBe(4);
+
+    unmount();
+  });
+
+  it("caps single catch-up pass at MAX_CATCHUP_PAGES (20) and recovers remaining pages on next pass", async () => {
+    vi.spyOn(api, "getMatch").mockResolvedValue({ match: { ...sampleMatch, lastSeq: 22 } });
+    vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+    const ballsSpy = vi.spyOn(api, "getBalls").mockImplementation(async (_id, since = 0) => {
+      const next = since + 1;
+      if (next > 22) {
+        return { balls: [], hasMore: false, nextSince: since };
+      }
+      return {
+        balls: [makeBall(next, next % 4)],
+        hasMore: next < 22,
+        nextSince: next,
+      };
+    });
+
+    const { result, unmount } = renderHook(() => useMatchStream("demo"));
+    await act(async () => {
+      await flushMicrotasks(60);
+    });
+
+    // Stopped at exactly 20 pages during the initial pass
+    expect(ballsSpy).toHaveBeenCalledTimes(20);
+    expect(result.current.stream.lastBallSeq).toBe(20);
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual(
+      Array.from({ length: 20 }, (_, i) => i + 1),
+    );
+
+    // Next recovery fetches pages 21 and 22 cleanly with zero duplicates
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await flushMicrotasks(20);
+    });
+    expect(ballsSpy).toHaveBeenCalledTimes(22);
+    expect(ballsSpy).toHaveBeenNthCalledWith(21, "demo", 20, { limit: 300 });
+    expect(ballsSpy).toHaveBeenNthCalledWith(22, "demo", 21, { limit: 300 });
+    expect(result.current.stream.lastBallSeq).toBe(22);
+    expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual(
+      Array.from({ length: 22 }, (_, i) => i + 1),
+    );
+
+    unmount();
+  });
+
+  it("re-arms fallback polling after offline -> online while empty-cycle recovery remains deferred", async () => {
+    const origOnLine = Object.getOwnPropertyDescriptor(navigator, "onLine");
+    let onLine = true;
+    Object.defineProperty(navigator, "onLine", { configurable: true, get: () => onLine });
+
+    try {
+      const getMatchSpy = vi
+        .spyOn(api, "getMatch")
+        .mockResolvedValue({ match: { ...sampleMatch, cycle: 2, lastSeq: 15 } });
+      vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+      const ballsSpy = vi
+        .spyOn(api, "getBalls")
+        .mockResolvedValueOnce({ balls: [], hasMore: false, nextSince: 0 }) // initial empty
+        .mockResolvedValueOnce({ balls: [], hasMore: false, nextSince: 0 }) // online retry still empty
+        .mockResolvedValueOnce({
+          balls: [makeBall(16, 4, "demo", 2)],
+          hasMore: false,
+          nextSince: 16,
+        }); // subsequent fallback recovers
+
+      const { result, unmount } = renderHook(() => useMatchStream("demo"));
+      await act(async () => {
+        await flushMicrotasks(10);
+      });
+      expect(result.current.stream.lastBallSeq).toBe(0);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Go offline: clears timer, no polling while offline
+      onLine = false;
+      act(() => {
+        window.dispatchEvent(new Event("offline"));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(1);
+
+      // Come back online while current cycle is still empty
+      onLine = true;
+      await act(async () => {
+        window.dispatchEvent(new Event("online"));
+        await flushMicrotasks(10);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(2);
+      expect(result.current.stream.lastBallSeq).toBe(0);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Online reset attempt=0 -> empty response bumped attempt=1 -> next fallback fires at 8s (no poll at 4s)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+        await flushMicrotasks(10);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(3);
+      expect(ballsSpy).toHaveBeenCalledTimes(3);
+      expect(result.current.stream.lastBallSeq).toBe(16);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.instances[0]!.url).toContain("since=16");
+
+      unmount();
+    } finally {
+      if (origOnLine) Object.defineProperty(navigator, "onLine", origOnLine);
+      else Reflect.deleteProperty(navigator, "onLine");
+    }
+  });
+
+  it("re-arms fallback polling after hidden -> foreground while empty-cycle recovery remains deferred", async () => {
+    const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+
+    try {
+      const getMatchSpy = vi
+        .spyOn(api, "getMatch")
+        .mockResolvedValue({ match: { ...sampleMatch, cycle: 2, lastSeq: 15 } });
+      vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+      vi.spyOn(api, "getBalls")
+        .mockResolvedValueOnce({ balls: [], hasMore: false, nextSince: 0 }) // initial empty (attempt -> 1)
+        .mockResolvedValueOnce({ balls: [], hasMore: false, nextSince: 0 }) // foreground empty (attempt -> 2 -> 16s)
+        .mockResolvedValueOnce({
+          balls: [makeBall(17, 1, "demo", 2)],
+          hasMore: false,
+          nextSince: 17,
+        }); // fallback retry succeeds
+
+      const { result, unmount } = renderHook(() => useMatchStream("demo"));
+      await act(async () => {
+        await flushMicrotasks(10);
+      });
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Hide tab: stops polling
+      hidden = true;
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(1);
+
+      // Return to foreground while current cycle is still empty
+      hidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await flushMicrotasks(10);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(2);
+      expect(result.current.stream.lastBallSeq).toBe(0);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Backoff preserved (attempt=2 -> 16s): nothing at 8s, fires at 16s, connects at since=17
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8_000);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8_000);
+        await flushMicrotasks(10);
+      });
+      expect(getMatchSpy).toHaveBeenCalledTimes(3);
+      expect(result.current.stream.lastBallSeq).toBe(17);
+      expect(result.current.stream.orderedBalls.map((b) => b.seq)).toEqual([17]);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.instances[0]!.url).toContain("since=17");
+
       unmount();
     } finally {
       if (origHidden) Object.defineProperty(document, "hidden", origHidden);

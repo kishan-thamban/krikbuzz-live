@@ -14,6 +14,8 @@ export {
   toBallEvent,
   type AppendDeliveryOptions,
   type AppendDeliveryResult,
+  type ListBallsOptions,
+  type ListBallsResult,
   type MatchScoreboardView,
 } from "./balls.js";
 export {

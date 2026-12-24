@@ -168,9 +168,22 @@ export const api = {
     );
   },
 
-  getBalls(matchId: string, since = 0): Promise<{ balls: BallEvent[] }> {
-    return apiRequest<{ balls: BallEvent[] }>(
-      `/api/matches/${encodeURIComponent(matchId)}/balls?since=${Math.max(0, Math.floor(since))}`,
+  getBalls(
+    matchId: string,
+    since = 0,
+    options?: { limit?: number; cycle?: number },
+  ): Promise<{ balls: BallEvent[]; hasMore?: boolean; nextSince?: number }> {
+    const params = new URLSearchParams({
+      since: String(Math.max(0, Math.floor(since))),
+    });
+    if (options?.limit !== undefined) {
+      params.set("limit", String(Math.max(1, Math.floor(options.limit))));
+    }
+    if (options?.cycle !== undefined) {
+      params.set("cycle", String(Math.max(1, Math.floor(options.cycle))));
+    }
+    return apiRequest<{ balls: BallEvent[]; hasMore?: boolean; nextSince?: number }>(
+      `/api/matches/${encodeURIComponent(matchId)}/balls?${params.toString()}`,
     );
   },
 

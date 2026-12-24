@@ -11,6 +11,15 @@ import {
 import { buildWsUrl } from "./config.ts";
 import type { MatchWsStatus } from "./matchState.ts";
 
+const REPLAY_LIMIT_REACHED_CODE = "REPLAY_LIMIT_REACHED";
+
+function parseValidNextSince(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  return null;
+}
+
 export interface MatchSocketCallbacks {
   getLastBallSeq: () => number;
   onStatusChange: (status: MatchWsStatus) => void;
@@ -58,6 +67,9 @@ export class MatchSocketClient {
   private connectTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private attempt = 0;
+  private replayLimitAttempts = 0;
+  private lastReplayLimitCursor: number | null = null;
+  private pendingReplayLimit = false;
   private intentionallyClosed = false;
   private hasConnectedBefore = false;
   private lastActivityAt = 0;
@@ -87,6 +99,9 @@ export class MatchSocketClient {
   public reconnectNow(): void {
     if (this.intentionallyClosed) return;
     this.attempt = 0;
+    this.replayLimitAttempts = 0;
+    this.lastReplayLimitCursor = null;
+    this.pendingReplayLimit = false;
     this.clearAllTimers();
     this.teardownSocket("Reconnecting");
     this.openSocket();
@@ -99,6 +114,9 @@ export class MatchSocketClient {
   public handleOffline(): void {
     if (this.intentionallyClosed) return;
     this.attempt = 0;
+    this.replayLimitAttempts = 0;
+    this.lastReplayLimitCursor = null;
+    this.pendingReplayLimit = false;
     this.clearAllTimers();
     this.teardownSocket("Offline");
     this.callbacks.onStatusChange("disconnected");
@@ -148,6 +166,7 @@ export class MatchSocketClient {
 
   public disconnect(): void {
     this.intentionallyClosed = true;
+    this.pendingReplayLimit = false;
     this.clearAllTimers();
     this.teardownSocket("Leaving match view");
     this.callbacks.onStatusChange("disconnected");
@@ -280,6 +299,7 @@ export class MatchSocketClient {
       if (this.intentionallyClosed || this.socket !== ws) return;
       this.clearConnectTimer();
       this.attempt = 0;
+      this.pendingReplayLimit = false;
       this.hasConnectedBefore = true;
       this.lastActivityAt = Date.now();
       this.callbacks.onStatusChange("connected");
@@ -302,11 +322,15 @@ export class MatchSocketClient {
       this.clearConnectTimer();
       this.clearWatchdogTimer();
       this.socket = null;
+      const wasReplayLimit = this.pendingReplayLimit;
+      this.pendingReplayLimit = false;
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
         this.callbacks.onStatusChange("disconnected");
         return;
       }
-      this.scheduleReconnect();
+      this.scheduleReconnect(
+        wasReplayLimit ? Math.max(this.attempt, this.replayLimitAttempts) : undefined,
+      );
     };
   }
 
@@ -324,7 +348,16 @@ export class MatchSocketClient {
     if (type === "ball") {
       const res = ballStreamEventSchema.safeParse(parsed);
       if (res.success) {
+        const prevCursor = this.callbacks.getLastBallSeq();
         this.callbacks.onBall(res.data);
+        const nextCursor = this.callbacks.getLastBallSeq();
+        if (
+          this.lastReplayLimitCursor !== null &&
+          (res.data.seq > this.lastReplayLimitCursor || nextCursor > prevCursor)
+        ) {
+          this.replayLimitAttempts = 0;
+          this.lastReplayLimitCursor = null;
+        }
       }
       return;
     }
@@ -354,6 +387,27 @@ export class MatchSocketClient {
     }
 
     if (type === "error") {
+      const code = (parsed as { code?: unknown }).code;
+      if (code === REPLAY_LIMIT_REACHED_CODE) {
+        // Validate server-supplied nextSince, but NEVER advance the client cursor
+        // solely from it — reconnect always uses getLastBallSeq().
+        const _validNextSince = parseValidNextSince(
+          (parsed as { nextSince?: unknown }).nextSince,
+        );
+        void _validNextSince;
+        const currentCursor = this.callbacks.getLastBallSeq();
+        if (
+          this.lastReplayLimitCursor !== null &&
+          currentCursor <= this.lastReplayLimitCursor
+        ) {
+          this.replayLimitAttempts += 1;
+        } else {
+          this.replayLimitAttempts = 0;
+        }
+        this.lastReplayLimitCursor = currentCursor;
+        this.pendingReplayLimit = true;
+        return;
+      }
       const msg = (parsed as { message?: unknown }).message;
       this.callbacks.onError(
         typeof msg === "string" ? msg : "Realtime stream error. Reconnecting...",
@@ -361,16 +415,18 @@ export class MatchSocketClient {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(attemptOverride?: number): void {
     if (this.intentionallyClosed) return;
     this.clearReconnectTimer();
     this.callbacks.onStatusChange("reconnecting");
+    const effectiveAttempt =
+      attemptOverride !== undefined ? attemptOverride : this.attempt;
     const baseDelay = Math.min(
       this.maxBackoffMs,
-      500 * Math.pow(2, this.attempt),
+      500 * Math.pow(2, effectiveAttempt),
     );
     const jitter = Math.floor(Math.random() * 250);
-    this.attempt += 1;
+    this.attempt = Math.max(this.attempt + 1, effectiveAttempt + 1);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();
