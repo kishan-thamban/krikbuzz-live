@@ -65,9 +65,9 @@ services:
       - key: OUTBOX_LEASE_SECONDS
         value: "30"
       - key: OUTBOX_MAX_ATTEMPTS
-        value: "5"
+        value: "10"
       - key: OUTBOX_BACKOFF_BASE_MS
-        value: "500"
+        value: "2000"
       - key: OUTBOX_RETENTION_DAYS
         value: "7"
       # Prediction reconciliation runs synchronously per completed over; periodic sweep
