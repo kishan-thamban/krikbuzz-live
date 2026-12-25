@@ -240,4 +240,67 @@ describe("asynchronous AI ball commentary worker", () => {
     expect(stopResolved).toBe(true);
     expect(savedBeforeStopResolved).toBe(true);
   });
+
+  it("pauses worker globally on HTTP 429, stops the batch immediately, honors Retry-After, and resumes cleanly", async () => {
+    await appendNextBall(prisma, { matchId: "demo", autoLoop: true, rng: () => 0.2 });
+    await appendNextBall(prisma, { matchId: "demo", autoLoop: true, rng: () => 0.4 });
+    await appendNextBall(prisma, { matchId: "demo", autoLoop: true, rng: () => 0.65 });
+
+    let mode: "429_header" | "429_no_header" | "ok" = "429_header";
+    let llmCalls = 0;
+
+    const worker = new CommentaryWorker({
+      prisma,
+      batchSize: 5,
+      retryBaseMs: 1000,
+      maxRateLimitBackoffMs: 4000,
+      llm: {
+        name: "rate-limited-llm",
+        model: "fake-model",
+        async complete() {
+          llmCalls += 1;
+          if (mode === "429_header") {
+            throw new LlmProviderError("Rate limit exceeded", "HTTP_ERROR", 429, 10);
+          }
+          if (mode === "429_no_header") {
+            throw new LlmProviderError("Rate limit exceeded", "HTTP_ERROR", 429);
+          }
+          return { text: "Worked nicely into the leg side.", model: "fake-model" };
+        },
+      },
+    });
+
+    // 1) First 429 with Retry-After=10s stops the 3-ball batch after ONE call
+    const t1 = await worker.tick(10_000);
+    expect(t1.inspected).toBe(3);
+    expect(t1.failed).toBe(1);
+    expect(t1.rateLimitPaused).toBe(true);
+    expect(llmCalls).toBe(1);
+
+    // 2) Ticks during the 10s global cooldown make ZERO LLM calls and do not inspect DB
+    const tDuring = await worker.tick(15_000);
+    expect(tDuring.inspected).toBe(0);
+    expect(tDuring.rateLimitPaused).toBe(true);
+    expect(llmCalls).toBe(1);
+
+    // 3) After 10s cooldown expires, a 429 WITHOUT Retry-After applies bounded exponential backoff (1s -> 2s)
+    mode = "429_no_header";
+    const t2 = await worker.tick(20_000);
+    expect(t2.failed).toBe(1);
+    expect(t2.rateLimitPaused).toBe(true);
+    expect(llmCalls).toBe(2);
+
+    // Still paused at +1999ms (2s backoff for 2nd consecutive 429 hit)
+    const tStillPaused = await worker.tick(21_999);
+    expect(tStillPaused.rateLimitPaused).toBe(true);
+    expect(llmCalls).toBe(2);
+
+    // 4) Once cooldown expires and provider recovers, all 3 balls complete cleanly
+    mode = "ok";
+    const tRecovered = await worker.tick(22_000);
+    expect(tRecovered.generated).toBe(3);
+    expect(tRecovered.failed).toBe(0);
+    expect(tRecovered.rateLimitPaused).toBeUndefined();
+    expect(llmCalls).toBe(5);
+  });
 });

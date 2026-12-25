@@ -4,7 +4,7 @@ import {
   type PrismaClient,
   type SaveCommentaryResult,
 } from "@krikbuzz/db";
-import type { BallEvent, LlmClient } from "@krikbuzz/shared";
+import { LlmProviderError, type BallEvent, type LlmClient } from "@krikbuzz/shared";
 
 const COMMENTARY_SYSTEM_PROMPT = [
   "You are a concise cricket commentator.",
@@ -59,6 +59,8 @@ export interface CommentaryWorkerOptions {
   batchSize?: number;
   retryBaseMs?: number;
   maxRetryBackoffMs?: number;
+  /** Maximum fallback exponential backoff on HTTP 429 without Retry-After (default: 5 min). */
+  maxRateLimitBackoffMs?: number;
   /** Optional idle guard; when returning false, ticks are skipped until resumed. */
   shouldPoll?: () => boolean;
   onCommentarySaved?: (result: SaveCommentaryResult) => void;
@@ -71,6 +73,7 @@ export interface CommentaryTickStats {
   skippedDuplicate: number;
   failed: number;
   backoffSkipped: number;
+  rateLimitPaused?: boolean;
 }
 
 /**
@@ -86,11 +89,15 @@ export class CommentaryWorker {
   private readonly batchSize: number;
   private readonly retryBaseMs: number;
   private readonly maxRetryBackoffMs: number;
+  private readonly maxRateLimitBackoffMs: number;
+  private readonly maxRetryAfterMs = 60 * 60 * 1000;
   private readonly shouldPoll?: () => boolean;
   private readonly onCommentarySaved?: (result: SaveCommentaryResult) => void;
   private readonly onError?: (error: unknown, ball?: BallEvent) => void;
 
   private readonly retryState = new Map<string, { failures: number; nextAt: number }>();
+  private globalCooldownUntilMs = 0;
+  private globalRateLimitHits = 0;
   private timer: NodeJS.Timeout | null = null;
   private activeTick: Promise<CommentaryTickStats> | null = null;
   private running = false;
@@ -103,6 +110,7 @@ export class CommentaryWorker {
     this.batchSize = options.batchSize ?? 5;
     this.retryBaseMs = options.retryBaseMs ?? 2000;
     this.maxRetryBackoffMs = options.maxRetryBackoffMs ?? 60_000;
+    this.maxRateLimitBackoffMs = options.maxRateLimitBackoffMs ?? 300_000;
     this.shouldPoll = options.shouldPoll;
     this.onCommentarySaved = options.onCommentarySaved;
     this.onError = options.onError;
@@ -118,6 +126,9 @@ export class CommentaryWorker {
     };
 
     if (this.ticking) return stats;
+    if (nowMs < this.globalCooldownUntilMs) {
+      return { ...stats, rateLimitPaused: true };
+    }
     this.ticking = true;
 
     try {
@@ -156,6 +167,8 @@ export class CommentaryWorker {
           });
 
           this.retryState.delete(ball.id);
+          this.globalRateLimitHits = 0;
+          this.globalCooldownUntilMs = 0;
           if (saved) {
             stats.generated += 1;
             this.onCommentarySaved?.(saved);
@@ -164,6 +177,21 @@ export class CommentaryWorker {
           }
         } catch (err) {
           stats.failed += 1;
+          if (err instanceof LlmProviderError && err.statusCode === 429) {
+            this.globalRateLimitHits += 1;
+            const cooldownMs =
+              err.retryAfterSeconds !== undefined && err.retryAfterSeconds > 0
+                ? Math.min(err.retryAfterSeconds * 1000, this.maxRetryAfterMs)
+                : Math.min(
+                    this.maxRateLimitBackoffMs,
+                    this.retryBaseMs * Math.pow(2, this.globalRateLimitHits - 1),
+                  );
+            this.globalCooldownUntilMs = nowMs + cooldownMs;
+            stats.rateLimitPaused = true;
+            this.onError?.(err, ball);
+            // Stop remaining items in this batch immediately to avoid amplifying 429s.
+            break;
+          }
           const prevFailures = retry?.failures ?? 0;
           const nextFailures = prevFailures + 1;
           const delay = Math.min(
@@ -199,6 +227,7 @@ export class CommentaryWorker {
 
   nudge(): void {
     if (!this.running || this.ticking) return;
+    if (Date.now() < this.globalCooldownUntilMs) return;
     void this.runTick();
   }
 
@@ -234,5 +263,7 @@ export class CommentaryWorker {
       this.activeTick = null;
     }
     this.retryState.clear();
+    this.globalCooldownUntilMs = 0;
+    this.globalRateLimitHits = 0;
   }
 }

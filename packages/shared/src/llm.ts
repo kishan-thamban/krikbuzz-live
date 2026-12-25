@@ -37,17 +37,43 @@ export class LlmProviderError extends Error {
     | "NETWORK_ERROR"
     | "UNCONFIGURED";
   public readonly statusCode?: number;
+  public readonly retryAfterSeconds?: number;
 
   constructor(
     message: string,
     code: LlmProviderError["code"],
     statusCode?: number,
+    retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "LlmProviderError";
     this.code = code;
     this.statusCode = statusCode;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+/**
+ * Parses an HTTP Retry-After header supporting both delta-seconds and HTTP-date
+ * formats (RFC 9110). Returns undefined for missing, invalid, or past dates.
+ */
+export function parseRetryAfterSeconds(
+  rawHeader: string | null | undefined,
+  nowMs = Date.now(),
+): number | undefined {
+  if (typeof rawHeader !== "string") return undefined;
+  const trimmed = rawHeader.trim();
+  if (trimmed.length === 0) return undefined;
+
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : undefined;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isNaN(parsedMs)) return undefined;
+  const deltaSeconds = Math.ceil((parsedMs - nowMs) / 1000);
+  return deltaSeconds > 0 ? deltaSeconds : undefined;
 }
 
 export interface OpenAiCompatibleLlmConfig {
@@ -119,10 +145,15 @@ export function createOpenAiCompatibleLlmClient(
         });
 
         if (!response.ok) {
+          const retryAfterSeconds =
+            response.status === 429
+              ? parseRetryAfterSeconds(response.headers.get("retry-after"))
+              : undefined;
           throw new LlmProviderError(
             `LLM provider returned HTTP ${response.status}`,
             "HTTP_ERROR",
             response.status,
+            retryAfterSeconds,
           );
         }
 

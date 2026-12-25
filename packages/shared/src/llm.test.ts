@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { createOpenAiCompatibleLlmClient, LlmProviderError } from "./llm.js";
+import {
+  createOpenAiCompatibleLlmClient,
+  LlmProviderError,
+  parseRetryAfterSeconds,
+} from "./llm.js";
 
 describe("createOpenAiCompatibleLlmClient", () => {
   it("calls configurable endpoint with bearer token and parses message content", async () => {
@@ -107,5 +111,88 @@ describe("createOpenAiCompatibleLlmClient", () => {
         timeoutMs: 1000,
       }),
     ).toThrow(/http or https/);
+  });
+
+  it("parses Retry-After numeric seconds and HTTP-date formats on HTTP 429", async () => {
+    const fixedNow = Date.parse("2026-12-24T16:00:00.000Z");
+    expect(parseRetryAfterSeconds("42", fixedNow)).toBe(42);
+    expect(parseRetryAfterSeconds(" 0 ", fixedNow)).toBe(0);
+    expect(parseRetryAfterSeconds("Thu, 24 Dec 2026 16:01:15 GMT", fixedNow)).toBe(75);
+    expect(parseRetryAfterSeconds("Thu, 24 Dec 2026 15:59:00 GMT", fixedNow)).toBeUndefined();
+    expect(parseRetryAfterSeconds("not-a-date", fixedNow)).toBeUndefined();
+    expect(parseRetryAfterSeconds("-5", fixedNow)).toBeUndefined();
+    expect(parseRetryAfterSeconds(null, fixedNow)).toBeUndefined();
+
+    // Numeric Retry-After via HTTP 429 response
+    const numFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("Too many requests", {
+        status: 429,
+        headers: { "Retry-After": "12" },
+      }),
+    );
+    const numClient = createOpenAiCompatibleLlmClient({
+      baseUrl: "https://llm.example.com/v1",
+      apiKey: "sk-secret",
+      model: "m",
+      timeoutMs: 1000,
+      fetchImpl: numFetch,
+    });
+    await expect(
+      numClient.complete({ messages: [{ role: "user", content: "hi" }] }),
+    ).rejects.toMatchObject({
+      code: "HTTP_ERROR",
+      statusCode: 429,
+      retryAfterSeconds: 12,
+    });
+
+    // HTTP-date Retry-After via HTTP 429 response
+    const futureDate = new Date(Date.now() + 30_000).toUTCString();
+    const dateFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("Too many requests", {
+        status: 429,
+        headers: { "Retry-After": futureDate },
+      }),
+    );
+    const dateClient = createOpenAiCompatibleLlmClient({
+      baseUrl: "https://llm.example.com/v1",
+      apiKey: "sk-secret",
+      model: "m",
+      timeoutMs: 1000,
+      fetchImpl: dateFetch,
+    });
+    try {
+      await dateClient.complete({ messages: [{ role: "user", content: "hi" }] });
+      expect.unreachable("Should have thrown 429");
+    } catch (err) {
+      expect(err).toBeInstanceOf(LlmProviderError);
+      const llmErr = err as LlmProviderError;
+      expect(llmErr.statusCode).toBe(429);
+      expect(llmErr.retryAfterSeconds).toBeGreaterThanOrEqual(28);
+      expect(llmErr.retryAfterSeconds).toBeLessThanOrEqual(32);
+    }
+
+    // Missing / invalid Retry-After leaves retryAfterSeconds undefined
+    const invalidFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("Too many requests", {
+        status: 429,
+        headers: { "Retry-After": "bogus" },
+      }),
+    );
+    const invalidClient = createOpenAiCompatibleLlmClient({
+      baseUrl: "https://llm.example.com/v1",
+      apiKey: "sk-secret",
+      model: "m",
+      timeoutMs: 1000,
+      fetchImpl: invalidFetch,
+    });
+    try {
+      await invalidClient.complete({ messages: [{ role: "user", content: "hi" }] });
+      expect.unreachable("Should have thrown 429");
+    } catch (err) {
+      const llmErr = err as LlmProviderError;
+      expect(llmErr.statusCode).toBe(429);
+      expect(llmErr.retryAfterSeconds).toBeUndefined();
+      expect(llmErr.message).not.toContain("sk-secret");
+    }
   });
 });
