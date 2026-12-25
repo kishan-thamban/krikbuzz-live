@@ -12,11 +12,17 @@ import {
 import { HomePage } from "../pages/HomePage.tsx";
 import { AuthModal } from "../components/AuthModal.tsx";
 import { BallFeed } from "../components/BallFeed.tsx";
+import { MatchFigures } from "../components/MatchFigures.tsx";
 import { Navbar } from "../components/Navbar.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
 import { ScoreboardHeader } from "../components/ScoreboardHeader.tsx";
 import { ChatPanel } from "../components/ChatPanel.tsx";
 import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
+import {
+  loadScorecardSnapshot,
+  saveScorecardSnapshot,
+  SCORECARD_CACHE_PREFIX,
+} from "../lib/scorecardCache.ts";
 import { App } from "../App.tsx";
 
 const sampleMatch: MatchScoreboardView = {
@@ -1044,21 +1050,66 @@ describe("ChatPanel", () => {
 });
 
 describe("AskMatchPanel", () => {
-  it("submits suggested questions and handles 503 unavailable responses", async () => {
+  it("submits suggested questions and distinguishes transient 503/429 from unconfigured state", async () => {
     vi.spyOn(api, "askMatch")
       .mockResolvedValueOnce({ answer: "A. Sharma leads with 10 runs off 2 balls." })
-      .mockRejectedValueOnce(new ApiError(503, "Not configured"));
+      .mockRejectedValueOnce(new ApiError(503, "Temporary outage", undefined, 15))
+      .mockRejectedValueOnce(
+        new ApiError(429, "Daily Ask the Match quota reached.", undefined, 60),
+      );
 
-    render(<AskMatchPanel matchId="demo" />);
+    render(<AskMatchPanel matchId="demo" providerConfigured={true} />);
     fireEvent.click(screen.getByRole("button", { name: "Who is the top scorer?" }));
     expect(
       await screen.findByText(/A. Sharma leads with 10 runs/i),
     ).toBeInTheDocument();
 
+    // Transient 503 stays retryable and does NOT falsely claim no provider is configured
     fireEvent.click(screen.getByRole("button", { name: "What is the current run rate?" }));
-    expect(
-      await screen.findByText(/currently unavailable because no AI provider is configured/i),
-    ).toBeInTheDocument();
+    const transientAlert = await screen.findByRole("alert");
+    expect(transientAlert).toHaveTextContent(/temporarily unavailable\. Try again in 15s/i);
+    expect(screen.getByLabelText("Ask a question about this match")).not.toBeDisabled();
+    expect(screen.getByText("Temp Offline")).toBeInTheDocument();
+
+    // 429 rate-limit surfaces Retry-After cleanly
+    fireEvent.click(screen.getByRole("button", { name: "How many wickets have fallen?" }));
+    expect(await screen.findByText(/Try again in 60s/i)).toBeInTheDocument();
+  });
+
+  it("hides voice mic gracefully when SpeechRecognition is unsupported and enables it when supported", () => {
+    const { unmount } = render(<AskMatchPanel matchId="demo" providerConfigured={true} />);
+    expect(screen.queryByRole("button", { name: /Speak your question/i })).not.toBeInTheDocument();
+    unmount();
+
+    const startMock = vi.fn();
+    class MockSpeechRecognition {
+      lang = "en-US";
+      interimResults = false;
+      maxAlternatives = 1;
+      onresult: ((ev: { results: Array<Array<{ transcript: string }>> }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      start() {
+        startMock();
+        this.onresult?.({ results: [[{ transcript: "What is the score?" }]] });
+        this.onend?.();
+      }
+      stop() {}
+      abort() {}
+    }
+
+    (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition = MockSpeechRecognition;
+    try {
+      render(<AskMatchPanel matchId="demo" providerConfigured={true} />);
+      const micBtn = screen.getByRole("button", { name: /Speak your question/i });
+      fireEvent.click(micBtn);
+      expect(startMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByLabelText("Ask a question about this match")).toHaveValue(
+        "What is the score?",
+      );
+    } finally {
+      delete (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition;
+    }
   });
 
   it("honestly disables Chat, Ask Match, and AI commentary when server capabilities are off", () => {
@@ -1196,6 +1247,125 @@ describe("MatchPage via App", () => {
       "1",
       "2",
     ]);
+    // Screen-reader striker announcement instead of bare asterisk
+    expect(screen.getByText(/\(on strike\)/i)).toBeInTheDocument();
     unmount();
+  });
+
+  it("renders three-highlight innings summary and supports keyboard tab navigation in MatchFigures", () => {
+    const inn2Ball: BallEvent = {
+      ...sampleBalls[0]!,
+      id: "inn2-1",
+      seq: 3,
+      innings: 2,
+      over: 0,
+      ball: 1,
+      battingTeam: "Delhi Royals",
+      bowlingTeam: "Mumbai Strikers",
+      batter: "Rishabh Pant",
+      bowler: "Jasprit Bumrah",
+      runs: 4,
+      totalRuns: 4,
+      wicket: false,
+      legalBall: true,
+      commentary: null,
+      commentaryAt: null,
+    };
+
+    render(
+      <MatchFigures
+        balls={[...sampleBalls, inn2Ball]}
+        cycle={1}
+        innings={2}
+        innings1Score={sampleMatch.innings1}
+        innings2Score={sampleMatch.innings2}
+        striker="Rishabh Pant"
+        nonStriker="David Warner"
+      />,
+    );
+
+    expect(screen.getByText("Top Scorer")).toBeInTheDocument();
+    expect(screen.getByText("Best Bowler")).toBeInTheDocument();
+    expect(screen.getByText("Boundaries")).toBeInTheDocument();
+    expect(screen.getByText("1×4 · 0×6")).toBeInTheDocument();
+
+    const inn2Tab = screen.getByRole("tab", { name: "Inn 2" });
+    const inn1Tab = screen.getByRole("tab", { name: "Inn 1" });
+    expect(inn2Tab).toHaveAttribute("aria-selected", "true");
+    expect(inn2Tab).toHaveAttribute("tabindex", "0");
+    expect(inn1Tab).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(inn2Tab, { key: "ArrowLeft" });
+    expect(inn1Tab).toHaveAttribute("aria-selected", "true");
+    expect(inn1Tab).toHaveFocus();
+  });
+
+  it("supports roving keyboard arrow navigation on prediction bucket radios", () => {
+    vi.spyOn(api, "getLeaderboard").mockResolvedValue({
+      matchId: "demo",
+      cycle: null,
+      leaderboard: [],
+    });
+
+    render(
+      <PredictionsPanel
+        matchId="demo"
+        activeCycle={1}
+        expectedOver={{ innings: 1, over: 2 }}
+        leaderboardVersion={0}
+      />,
+    );
+
+    const radios = screen.getAllByRole("radio");
+    expect(radios).toHaveLength(3);
+    expect(radios[0]).toHaveAttribute("tabindex", "0");
+    expect(radios[1]).toHaveAttribute("tabindex", "-1");
+
+    radios[0]!.focus();
+    fireEvent.keyDown(radios[0]!, { key: "ArrowRight" });
+    expect(radios[1]).toHaveAttribute("aria-checked", "true");
+    expect(radios[1]).toHaveFocus();
+
+    fireEvent.keyDown(radios[1]!, { key: "End" });
+    expect(radios[2]).toHaveAttribute("aria-checked", "true");
+    expect(radios[2]).toHaveFocus();
+  });
+
+  it("caches and validates offline scorecard snapshots safely and discards corrupt data", () => {
+    saveScorecardSnapshot("demo", sampleMatch, sampleBalls);
+    const loaded = loadScorecardSnapshot("demo");
+    expect(loaded).not.toBeNull();
+    expect(loaded!.match.id).toBe("demo");
+    expect(loaded!.balls).toHaveLength(sampleBalls.length);
+    expect(Number.isNaN(Date.parse(loaded!.savedAt))).toBe(false);
+
+    // Corrupt entry is removed cleanly instead of throwing
+    window.localStorage.setItem(`${SCORECARD_CACHE_PREFIX}demo`, "{bad-json");
+    expect(loadScorecardSnapshot("demo")).toBeNull();
+
+    // Mismatched matchId is rejected and removed
+    window.localStorage.setItem(
+      `${SCORECARD_CACHE_PREFIX}demo`,
+      JSON.stringify({ match: { ...sampleMatch, id: "other" }, balls: [], savedAt: new Date().toISOString() }),
+    );
+    expect(loadScorecardSnapshot("demo")).toBeNull();
+    expect(window.localStorage.getItem(`${SCORECARD_CACHE_PREFIX}demo`)).toBeNull();
+  });
+
+  it("supports keyboard arrow navigation on AuthModal login/signup tabs", () => {
+    useAuthStore.setState({ authModalOpen: true, authModalMode: "login" });
+    render(<AuthModal />);
+    const loginTab = screen.getByRole("tab", { name: "Log in" });
+    const signupTab = screen.getByRole("tab", { name: "Sign up" });
+    expect(loginTab).toHaveAttribute("tabindex", "0");
+    expect(signupTab).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(loginTab, { key: "ArrowRight" });
+    expect(useAuthStore.getState().authModalMode).toBe("signup");
+    expect(signupTab).toHaveFocus();
+
+    fireEvent.keyDown(signupTab, { key: "ArrowLeft" });
+    expect(useAuthStore.getState().authModalMode).toBe("login");
+    expect(loginTab).toHaveFocus();
   });
 });

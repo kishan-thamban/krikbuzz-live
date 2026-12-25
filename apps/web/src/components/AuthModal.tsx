@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AlertCircle, Eye, EyeOff, Loader2, X } from "lucide-react";
 import { loginRequestSchema, signupRequestSchema } from "@krikbuzz/shared";
 import { api, ApiError } from "../lib/api.ts";
@@ -25,6 +25,8 @@ export function AuthModal() {
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const loginTabRef = useRef<HTMLButtonElement | null>(null);
+  const signupTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!authModalOpen) return;
@@ -72,6 +74,27 @@ export function AuthModal() {
   if (!authModalOpen) return null;
 
   const isSignup = authModalMode === "signup";
+
+  const handleModeTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") {
+      return;
+    }
+    e.preventDefault();
+    setError(null);
+    if (e.key === "Home") {
+      openAuthModal("login");
+      loginTabRef.current?.focus();
+    } else if (e.key === "End") {
+      openAuthModal("signup");
+      signupTabRef.current?.focus();
+    } else if (isSignup) {
+      openAuthModal("login");
+      loginTabRef.current?.focus();
+    } else {
+      openAuthModal("signup");
+      signupTabRef.current?.focus();
+    }
+  };
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -172,13 +195,16 @@ export function AuthModal() {
           className="mt-5 grid grid-cols-2 gap-1 rounded-full border border-border-subtle bg-canvas-subtle p-1"
         >
           <button
+            ref={loginTabRef}
             type="button"
             role="tab"
+            tabIndex={!isSignup ? 0 : -1}
             aria-selected={!isSignup}
             onClick={() => {
               setError(null);
               openAuthModal("login");
             }}
+            onKeyDown={handleModeTabKeyDown}
             className={`kb-pill-tab min-h-[38px] w-full ${
               !isSignup ? "kb-pill-tab-active" : ""
             }`}
@@ -186,13 +212,16 @@ export function AuthModal() {
             Log in
           </button>
           <button
+            ref={signupTabRef}
             type="button"
             role="tab"
+            tabIndex={isSignup ? 0 : -1}
             aria-selected={isSignup}
             onClick={() => {
               setError(null);
               openAuthModal("signup");
             }}
+            onKeyDown={handleModeTabKeyDown}
             className={`kb-pill-tab min-h-[38px] w-full ${
               isSignup ? "kb-pill-tab-active" : ""
             }`}

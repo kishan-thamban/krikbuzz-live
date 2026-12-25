@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, ArrowLeft, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { AlertCircle, ArrowLeft, RefreshCw, WifiOff } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import type { CapabilitiesResponse } from "@krikbuzz/shared";
 import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
@@ -8,8 +8,14 @@ import { ChatPanel } from "../components/ChatPanel.tsx";
 import { MatchFigures } from "../components/MatchFigures.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
 import { ScoreboardHeader } from "../components/ScoreboardHeader.tsx";
+import { WicketAlertsButton } from "../components/WicketAlertsButton.tsx";
 import { useMatchStream } from "../hooks/useMatchStream.ts";
 import { api } from "../lib/api.ts";
+import { deriveLiveMatchView } from "../lib/matchState.ts";
+import {
+  loadScorecardSnapshot,
+  saveScorecardSnapshot,
+} from "../lib/scorecardCache.ts";
 
 type MobileTab = "live" | "predict" | "chat" | "ask";
 type DesktopRailTab = "predict" | "chat" | "ask";
@@ -37,6 +43,69 @@ function MatchView({ id }: { id: string }) {
   const [mobileTab, setMobileTab] = useState<MobileTab>("live");
   const [railTab, setRailTab] = useState<DesktopRailTab>("predict");
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
+  const mobileTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const railTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // Persist last successfully loaded live scorecard for offline viewing (never shown as live).
+  useEffect(() => {
+    if (!loading && !error && matchMeta) {
+      saveScorecardSnapshot(id, matchMeta, stream.orderedBalls);
+    }
+  }, [id, loading, error, matchMeta, stream.orderedBalls]);
+
+  const cachedSnapshot = useMemo(() => {
+    if (!error && matchMeta) return null;
+    return loadScorecardSnapshot(id);
+  }, [id, error, matchMeta]);
+
+  const cachedDerived = useMemo(() => {
+    if (!cachedSnapshot) return null;
+    return deriveLiveMatchView(cachedSnapshot.match, cachedSnapshot.balls);
+  }, [cachedSnapshot]);
+
+  const showingOfflineSnapshot = Boolean(
+    (!matchMeta || error) && cachedSnapshot && cachedDerived,
+  );
+  const displayMatch = showingOfflineSnapshot ? cachedSnapshot!.match : matchMeta;
+  const displayDerived = showingOfflineSnapshot ? cachedDerived : derived;
+  const displayBalls = showingOfflineSnapshot
+    ? cachedSnapshot!.balls
+    : stream.orderedBalls;
+  const displayWsStatus = showingOfflineSnapshot ? "disconnected" : wsStatus;
+
+  const mobileTabs = [
+    ["live", "Live"],
+    ["predict", "Predict"],
+    ["chat", "Chat"],
+    ["ask", "Ask AI"],
+  ] as const;
+
+  const railTabs = [
+    ["predict", "Predict"],
+    ["chat", "Chat"],
+    ["ask", "Ask AI"],
+  ] as const;
+
+  const handleRovingTabKeyDown = <T extends string>(
+    e: KeyboardEvent<HTMLButtonElement>,
+    items: ReadonlyArray<readonly [T, string]>,
+    idx: number,
+    refs: Array<HTMLButtonElement | null>,
+    select: (key: T) => void,
+  ) => {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % items.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + items.length) % items.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = items.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const target = items[nextIdx]?.[0];
+    if (target) {
+      select(target);
+      refs[nextIdx]?.focus();
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -53,9 +122,9 @@ function MatchView({ id }: { id: string }) {
     };
   }, []);
 
-  const firstInningsBattingTeam = derived
-    ? stream.orderedBalls.find(
-        (b) => b.cycle === derived.activeCycle && b.innings === 1,
+  const firstInningsBattingTeam = displayDerived
+    ? displayBalls.find(
+        (b) => b.cycle === displayDerived.activeCycle && b.innings === 1,
       )?.battingTeam ?? null
     : null;
 
@@ -69,14 +138,22 @@ function MatchView({ id }: { id: string }) {
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           All matches
         </Link>
-        {stream.wsError && (
-          <span role="alert" className="kb-badge kb-badge-warning max-w-full truncate">
-            {stream.wsError}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {displayMatch && !showingOfflineSnapshot && (
+            <WicketAlertsButton
+              matchId={displayMatch.id}
+              serverEnabled={capabilities?.wicketPush}
+            />
+          )}
+          {stream.wsError && (
+            <span role="alert" className="kb-badge kb-badge-warning max-w-full truncate">
+              {stream.wsError}
+            </span>
+          )}
+        </div>
       </div>
 
-      {loading && !matchMeta ? (
+      {loading && !displayMatch ? (
         <div className="space-y-5" aria-busy="true" aria-label="Loading match">
           <div className="kb-card h-48 animate-pulse" />
           <div className="grid gap-5 lg:grid-cols-12">
@@ -84,7 +161,7 @@ function MatchView({ id }: { id: string }) {
             <div className="kb-card h-72 animate-pulse lg:col-span-4" />
           </div>
         </div>
-      ) : error || !matchMeta || !derived ? (
+      ) : !displayMatch || !displayDerived ? (
         <div
           role="alert"
           className="kb-card flex flex-col items-start justify-between gap-4 border-danger/35 bg-danger-soft p-6 sm:flex-row sm:items-center"
@@ -111,12 +188,41 @@ function MatchView({ id }: { id: string }) {
         </div>
       ) : (
         <>
+          {showingOfflineSnapshot && cachedSnapshot && (
+            <div
+              role="status"
+              className="kb-card flex flex-col items-start justify-between gap-3 border-warning/40 bg-warning-soft/75 px-4 py-3 text-xs text-[#efd08e] sm:flex-row sm:items-center"
+            >
+              <div className="flex items-start gap-2.5">
+                <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
+                <span>
+                  <strong className="font-semibold text-text-primary">
+                    Offline snapshot · Not live.
+                  </strong>{" "}
+                  Showing last saved scorecard from{" "}
+                  <span className="font-mono tabular-nums">
+                    {new Date(cachedSnapshot.savedAt).toLocaleString()}
+                  </span>
+                  . Reconnect to resume live updates.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={retry}
+                className="kb-btn kb-btn-secondary min-h-[36px] shrink-0 border-warning/40 px-3 text-xs text-text-primary"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Retry live
+              </button>
+            </div>
+          )}
+
           <ScoreboardHeader
-            match={matchMeta}
-            state={derived.state}
-            activeCycle={derived.activeCycle}
-            recentBalls={stream.orderedBalls.slice(-8)}
-            wsStatus={wsStatus}
+            match={displayMatch}
+            state={displayDerived.state}
+            activeCycle={displayDerived.activeCycle}
+            recentBalls={displayBalls.slice(-8)}
+            wsStatus={displayWsStatus}
             firstInningsBattingTeam={firstInningsBattingTeam}
           />
 
@@ -126,20 +232,26 @@ function MatchView({ id }: { id: string }) {
             aria-label="Match sections"
             className="grid grid-cols-4 gap-1 rounded-full border border-border-subtle bg-canvas-subtle p-1 lg:hidden"
           >
-            {(
-              [
-                ["live", "Live"],
-                ["predict", "Predict"],
-                ["chat", "Chat"],
-                ["ask", "Ask AI"],
-              ] as const
-            ).map(([key, label]) => (
+            {mobileTabs.map(([key, label], idx) => (
               <button
                 key={key}
+                ref={(el) => {
+                  mobileTabRefs.current[idx] = el;
+                }}
                 type="button"
                 role="tab"
+                tabIndex={mobileTab === key ? 0 : -1}
                 aria-selected={mobileTab === key}
                 onClick={() => setMobileTab(key)}
+                onKeyDown={(e) =>
+                  handleRovingTabKeyDown(
+                    e,
+                    mobileTabs,
+                    idx,
+                    mobileTabRefs.current,
+                    setMobileTab,
+                  )
+                }
                 className={`kb-pill-tab min-h-[40px] w-full px-1 text-xs ${
                   mobileTab === key ? "kb-pill-tab-active" : ""
                 }`}
@@ -157,16 +269,17 @@ function MatchView({ id }: { id: string }) {
               }`}
             >
               <MatchFigures
-                balls={stream.orderedBalls}
-                cycle={derived.activeCycle}
-                innings={derived.state.innings}
-                innings1Score={derived.state.innings1}
-                innings2Score={derived.state.innings2}
-                striker={derived.state.striker}
-                nonStriker={derived.state.nonStriker}
+                key={displayDerived.activeCycle}
+                balls={displayBalls}
+                cycle={displayDerived.activeCycle}
+                innings={displayDerived.state.innings}
+                innings1Score={displayDerived.state.innings1}
+                innings2Score={displayDerived.state.innings2}
+                striker={displayDerived.state.striker}
+                nonStriker={displayDerived.state.nonStriker}
               />
               <BallFeed
-                balls={stream.orderedBalls}
+                balls={displayBalls}
                 loading={false}
                 commentaryEnabled={capabilities?.commentary}
               />
@@ -184,19 +297,26 @@ function MatchView({ id }: { id: string }) {
                 aria-label="Fan panels"
                 className="hidden grid-cols-3 gap-1 rounded-full border border-border-subtle bg-canvas-subtle p-1 lg:grid"
               >
-                {(
-                  [
-                    ["predict", "Predict"],
-                    ["chat", "Chat"],
-                    ["ask", "Ask AI"],
-                  ] as const
-                ).map(([key, label]) => (
+                {railTabs.map(([key, label], idx) => (
                   <button
                     key={key}
+                    ref={(el) => {
+                      railTabRefs.current[idx] = el;
+                    }}
                     type="button"
                     role="tab"
+                    tabIndex={railTab === key ? 0 : -1}
                     aria-selected={railTab === key}
                     onClick={() => setRailTab(key)}
+                    onKeyDown={(e) =>
+                      handleRovingTabKeyDown(
+                        e,
+                        railTabs,
+                        idx,
+                        railTabRefs.current,
+                        setRailTab,
+                      )
+                    }
                     className={`kb-pill-tab min-h-[38px] w-full px-2 text-xs ${
                       railTab === key ? "kb-pill-tab-active" : ""
                     }`}
@@ -216,9 +336,11 @@ function MatchView({ id }: { id: string }) {
                 }
               >
                 <PredictionsPanel
-                  matchId={matchMeta.id}
-                  activeCycle={derived.activeCycle}
-                  expectedOver={derived.expectedPredictionOver}
+                  matchId={displayMatch.id}
+                  activeCycle={displayDerived.activeCycle}
+                  expectedOver={
+                    showingOfflineSnapshot ? null : displayDerived.expectedPredictionOver
+                  }
                   leaderboardVersion={stream.leaderboardVersion}
                 />
               </div>
@@ -233,7 +355,7 @@ function MatchView({ id }: { id: string }) {
                 }
               >
                 <ChatPanel
-                  matchId={matchMeta.id}
+                  matchId={displayMatch.id}
                   messages={stream.chatMessages}
                   onMessageAccepted={appendAcceptedChat}
                   moderationConfigured={capabilities?.chatModeration}
@@ -250,7 +372,7 @@ function MatchView({ id }: { id: string }) {
                 }
               >
                 <AskMatchPanel
-                  matchId={matchMeta.id}
+                  matchId={displayMatch.id}
                   providerConfigured={capabilities?.askMatch}
                 />
               </div>

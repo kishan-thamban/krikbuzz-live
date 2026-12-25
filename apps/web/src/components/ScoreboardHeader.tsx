@@ -287,7 +287,8 @@ export function ScoreboardHeader({
                 </p>
                 <p className="mt-1 truncate font-semibold text-text-primary">
                   {state.striker}
-                  <span className="ml-0.5 text-accent">*</span>
+                  <span className="ml-0.5 text-accent" aria-hidden="true">*</span>
+                  <span className="sr-only"> (on strike)</span>
                 </p>
                 {state.nonStriker && (
                   <p className="mt-0.5 truncate text-text-secondary">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { AlertCircle, CheckCircle2, Loader2, Lock, Trophy } from "lucide-react";
 import { PREDICTION_BUCKETS, type PredictionBucket } from "@krikbuzz/shared";
 import {
@@ -47,6 +47,24 @@ export function PredictionsPanel({
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [lbLoading, setLbLoading] = useState(true);
   const [lbError, setLbError] = useState<string | null>(null);
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleBucketKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const count = PREDICTION_BUCKETS.length;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIdx = (idx + 1) % count;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextIdx = (idx - 1 + count) % count;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = count - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const nextBucket = PREDICTION_BUCKETS[nextIdx];
+    if (nextBucket) {
+      setSelectedBucket(nextBucket);
+      setFeedback(null);
+      radioRefs.current[nextIdx]?.focus();
+    }
+  };
 
   const targetKey = expectedOver
     ? `${activeCycle}:${expectedOver.innings}:${expectedOver.over}`
@@ -211,18 +229,24 @@ export function PredictionsPanel({
               aria-label="Predicted runs bucket"
               className="grid grid-cols-3 gap-2"
             >
-              {PREDICTION_BUCKETS.map((bucket) => {
+              {PREDICTION_BUCKETS.map((bucket, idx) => {
                 const active = selectedBucket === bucket;
+                const isTabStop = active || (selectedBucket === null && idx === 0);
                 return (
                   <button
                     key={bucket}
+                    ref={(el) => {
+                      radioRefs.current[idx] = el;
+                    }}
                     type="button"
                     role="radio"
+                    tabIndex={isTabStop ? 0 : -1}
                     aria-checked={active}
                     onClick={() => {
                       setSelectedBucket(bucket);
                       setFeedback(null);
                     }}
+                    onKeyDown={(e) => handleBucketKeyDown(e, idx)}
                     className={`min-h-[48px] rounded-xl border font-mono text-sm font-bold tabular-nums transition ${
                       active
                         ? "border-transparent bg-pill-active-bg text-pill-active-fg"

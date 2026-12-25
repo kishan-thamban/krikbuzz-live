@@ -280,4 +280,51 @@ export const api = {
       },
     );
   },
+
+  getPushConfig(): Promise<{ enabled: boolean; publicKey: string | null }> {
+    return apiRequest<{ enabled: boolean; publicKey: string | null }>(
+      "/api/push/config",
+    );
+  },
+
+  getMyPushSubscriptions(
+    matchId: string,
+  ): Promise<{ subscribed: boolean; endpoints: string[] }> {
+    return apiRequest<{ subscribed: boolean; endpoints: string[] }>(
+      `/api/matches/${encodeURIComponent(matchId)}/push-subscriptions/me`,
+      {},
+      { auth: true },
+    );
+  },
+
+  subscribeWicketPush(
+    matchId: string,
+    subscription: { endpoint: string; keys: { p256dh: string; auth: string } },
+  ): Promise<{
+    subscription: { id: string; matchId: string; endpoint: string };
+    duplicate: boolean;
+  }> {
+    return apiRequest(
+      `/api/matches/${encodeURIComponent(matchId)}/push-subscriptions`,
+      {
+        method: "POST",
+        body: JSON.stringify(subscription),
+      },
+      { auth: true },
+    );
+  },
+
+  unsubscribeWicketPush(
+    matchId: string,
+    endpoint: string,
+  ): Promise<{ removed: number }> {
+    return apiRequest<{ removed: number }>(
+      `/api/matches/${encodeURIComponent(matchId)}/push-subscriptions`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ endpoint }),
+      },
+      { auth: true },
+    );
+  },
 };

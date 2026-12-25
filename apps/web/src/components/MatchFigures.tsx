@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import type { BallEvent, Innings, InningsScore } from "@krikbuzz/shared";
 import { computeInningsFigures } from "../lib/matchState.ts";
 
@@ -36,6 +36,7 @@ export function MatchFigures({
 }) {
   const hasInnings2Balls = balls.some((b) => b.cycle === cycle && b.innings === 2);
   const [selectedInnings, setSelectedInnings] = useState<Innings | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const viewInnings: Innings =
     selectedInnings !== null && (selectedInnings === 1 || hasInnings2Balls)
       ? selectedInnings
@@ -50,6 +51,44 @@ export function MatchFigures({
     return null;
   }
 
+  // Strictly derived 3-highlight innings summary (no fabricated stats).
+  const topBatter = batters.reduce<(typeof batters)[number] | null>(
+    (best, curr) => {
+      if (!best) return curr;
+      if (curr.runs !== best.runs) return curr.runs > best.runs ? curr : best;
+      return curr.balls < best.balls ? curr : best;
+    },
+    null,
+  );
+  const bestBowler = bowlers.reduce<(typeof bowlers)[number] | null>(
+    (best, curr) => {
+      if (!best) return curr;
+      if (curr.wickets !== best.wickets) return curr.wickets > best.wickets ? curr : best;
+      if (curr.runs !== best.runs) return curr.runs < best.runs ? curr : best;
+      return curr.economy < best.economy ? curr : best;
+    },
+    null,
+  );
+  const totalFours = batters.reduce((sum, b) => sum + b.fours, 0);
+  const totalSixes = batters.reduce((sum, b) => sum + b.sixes, 0);
+  const totalBoundaries = totalFours + totalSixes;
+
+  const handleInningsTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const tabs: readonly Innings[] = [1, 2];
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const target = tabs[nextIdx];
+    if (target) {
+      setSelectedInnings(target);
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
+
   return (
     <section aria-label="Batting and bowling figures" className="space-y-3">
       {hasInnings2Balls && (
@@ -58,25 +97,91 @@ export function MatchFigures({
             Innings Figures
           </h2>
           <div className="kb-pill-track" role="tablist" aria-label="Scorecard innings">
-            {([1, 2] as const).map((inn) => (
-              <button
-                key={inn}
-                type="button"
-                role="tab"
-                aria-selected={viewInnings === inn}
-                onClick={() => setSelectedInnings(inn)}
-                className={`kb-pill-tab min-h-[36px] px-3 text-xs sm:min-h-[34px] ${
-                  viewInnings === inn ? "kb-pill-tab-active" : ""
-                }`}
-              >
-                Inn {inn}
-              </button>
-            ))}
+            {([1, 2] as const).map((inn, idx) => {
+              const active = viewInnings === inn;
+              return (
+                <button
+                  key={inn}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  id={`innings-tab-${inn}`}
+                  type="button"
+                  role="tab"
+                  tabIndex={active ? 0 : -1}
+                  aria-selected={active}
+                  aria-controls={`innings-panel-${inn}`}
+                  onClick={() => setSelectedInnings(inn)}
+                  onKeyDown={(e) => handleInningsTabKeyDown(e, idx)}
+                  className={`kb-pill-tab min-h-[36px] px-3 text-xs sm:min-h-[34px] ${
+                    active ? "kb-pill-tab-active" : ""
+                  }`}
+                >
+                  Inn {inn}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
 
-      <div className="grid gap-4 md:grid-cols-2">
+      <div
+        id={`innings-panel-${viewInnings}`}
+        role={hasInnings2Balls ? "tabpanel" : undefined}
+        aria-labelledby={hasInnings2Balls ? `innings-tab-${viewInnings}` : undefined}
+        className="space-y-4"
+      >
+        {/* Three-highlight innings summary strip */}
+        <dl
+          aria-label={`Innings ${viewInnings} highlights`}
+          className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+        >
+          <div className="kb-inset px-3.5 py-2.5">
+            <dt className="text-[11px] font-semibold uppercase tracking-[0.06em] text-text-muted">
+              Top Scorer
+            </dt>
+            <dd className="mt-1 flex items-baseline justify-between gap-2">
+              <span className="truncate text-xs font-semibold text-text-primary">
+                {topBatter ? topBatter.batter : "—"}
+              </span>
+              {topBatter && (
+                <span className="shrink-0 font-mono text-xs font-bold text-accent tabular-nums">
+                  {topBatter.runs} ({topBatter.balls})
+                </span>
+              )}
+            </dd>
+          </div>
+          <div className="kb-inset px-3.5 py-2.5">
+            <dt className="text-[11px] font-semibold uppercase tracking-[0.06em] text-text-muted">
+              Best Bowler
+            </dt>
+            <dd className="mt-1 flex items-baseline justify-between gap-2">
+              <span className="truncate text-xs font-semibold text-text-primary">
+                {bestBowler ? bestBowler.bowler : "—"}
+              </span>
+              {bestBowler && (
+                <span className="shrink-0 font-mono text-xs font-bold text-accent tabular-nums">
+                  {bestBowler.wickets}/{bestBowler.runs} ({bestBowler.overs})
+                </span>
+              )}
+            </dd>
+          </div>
+          <div className="kb-inset px-3.5 py-2.5">
+            <dt className="text-[11px] font-semibold uppercase tracking-[0.06em] text-text-muted">
+              Boundaries
+            </dt>
+            <dd className="mt-1 flex items-baseline justify-between gap-2">
+              <span className="font-mono text-xs font-bold text-text-primary tabular-nums">
+                {totalBoundaries}
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-text-secondary tabular-nums">
+                {totalFours}×4 · {totalSixes}×6
+              </span>
+            </dd>
+          </div>
+        </dl>
+
+        <div className="grid gap-4 md:grid-cols-2">
         {/* Batting table */}
         <div className="kb-card overflow-hidden">
           <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-canvas-subtle/60 px-4 py-2.5">
@@ -212,6 +317,7 @@ export function MatchFigures({
               </tbody>
             </table>
           </div>
+        </div>
         </div>
       </div>
     </section>
