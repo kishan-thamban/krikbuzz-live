@@ -20,6 +20,8 @@ export interface DemoMatchSimulatorOptions {
   idlePauseMs?: number;
   /** Returns true if active viewers (e.g., connected WS clients) are present. */
   hasActiveViewers?: () => boolean;
+  /** Enqueues WICKET_PUSH outbox events on genuine wickets only when true (default: false). */
+  wicketPushEnabled?: boolean;
   ownerId?: string;
   rng?: () => number;
   now?: () => number;
@@ -34,6 +36,14 @@ export interface SimulatorMetrics {
   idlePauses: number;
   idleResumes: number;
   matchRecoveries: number;
+  /** Duration of the most recent tick execution (ms). */
+  lastTickDurationMs: number | null;
+  /** Wall-clock gap between consecutive tick starts (ms). */
+  lastTickStartIntervalMs: number | null;
+  /** Wall-clock gap between consecutive committed ball timestamps (ms). */
+  lastCommittedIntervalMs: number | null;
+  /** Count of ticks whose execution duration met or exceeded `intervalMs`. */
+  slowTicks: number;
 }
 
 /**
@@ -55,6 +65,7 @@ export class DemoMatchSimulator {
   private readonly lockRenewIntervalMs: number;
   private readonly idlePauseMs: number;
   private readonly hasActiveViewers?: () => boolean;
+  private readonly wicketPushEnabled: boolean;
   private readonly rng?: () => number;
   private readonly now: () => number;
   private readonly onBallAppended?: (result: AppendDeliveryResult) => void;
@@ -75,6 +86,12 @@ export class DemoMatchSimulator {
   private idlePauses = 0;
   private idleResumes = 0;
   private matchRecoveries = 0;
+  private lastTickStartedAtMs: number | null = null;
+  private lastTickDurationMs: number | null = null;
+  private lastTickStartIntervalMs: number | null = null;
+  private lastCommittedTimestampMs: number | null = null;
+  private lastCommittedIntervalMs: number | null = null;
+  private slowTicks = 0;
 
   constructor(options: DemoMatchSimulatorOptions) {
     this.prisma = options.prisma;
@@ -85,6 +102,7 @@ export class DemoMatchSimulator {
       options.lockRenewIntervalMs ?? Math.max(1000, Math.floor(options.lockTtlMs / 2));
     this.idlePauseMs = options.idlePauseMs ?? 0;
     this.hasActiveViewers = options.hasActiveViewers;
+    this.wicketPushEnabled = options.wicketPushEnabled ?? false;
     this.rng = options.rng;
     this.now = options.now ?? (() => Date.now());
     this.onBallAppended = options.onBallAppended;
@@ -118,6 +136,10 @@ export class DemoMatchSimulator {
       idlePauses: this.idlePauses,
       idleResumes: this.idleResumes,
       matchRecoveries: this.matchRecoveries,
+      lastTickDurationMs: this.lastTickDurationMs,
+      lastTickStartIntervalMs: this.lastTickStartIntervalMs,
+      lastCommittedIntervalMs: this.lastCommittedIntervalMs,
+      slowTicks: this.slowTicks,
     };
   }
 
@@ -176,16 +198,38 @@ export class DemoMatchSimulator {
         clearTimeout(this.timer);
         this.timer = null;
       }
-      this.scheduleAfterTick(this.tick());
+      this.launchScheduledTick();
     }
   }
 
-  private scheduleAfterTick(promise: Promise<unknown>): void {
-    void promise.finally(() => {
+  /**
+   * Schedules the next tick using a start-to-start deadline (`intervalMs` measured
+   * from when the current tick started, NOT when it finished), while guaranteeing
+   * strictly sequential execution with zero overlapping ticks.
+   *
+   * If a tick takes longer than `intervalMs`, the next tick runs immediately on the
+   * next macrotask (`delay = 0`) without building up a burst catch-up backlog.
+   */
+  private launchScheduledTick(): void {
+    const tickStartedAtMs = this.now();
+    if (this.lastTickStartedAtMs !== null) {
+      this.lastTickStartIntervalMs = tickStartedAtMs - this.lastTickStartedAtMs;
+    }
+    this.lastTickStartedAtMs = tickStartedAtMs;
+
+    void this.tick().finally(() => {
+      const durationMs = Math.max(0, this.now() - tickStartedAtMs);
+      this.lastTickDurationMs = durationMs;
+      if (durationMs >= this.intervalMs) {
+        this.slowTicks += 1;
+      }
       if (!this.running) return;
+      const delayMs = Math.max(0, this.intervalMs - durationMs);
       this.timer = setTimeout(() => {
-        this.scheduleAfterTick(this.tick());
-      }, this.intervalMs);
+        this.timer = null;
+        if (!this.running) return;
+        this.launchScheduledTick();
+      }, delayMs);
     });
   }
 
@@ -271,6 +315,7 @@ export class DemoMatchSimulator {
         result = await appendNextBall(this.prisma, {
           matchId: this.matchId,
           autoLoop: true,
+          wicketPushEnabled: this.wicketPushEnabled,
           rng: this.rng,
         });
       } catch (err) {
@@ -290,6 +335,7 @@ export class DemoMatchSimulator {
           result = await appendNextBall(this.prisma, {
             matchId: this.matchId,
             autoLoop: true,
+            wicketPushEnabled: this.wicketPushEnabled,
             rng: this.rng,
           });
         } else {
@@ -298,6 +344,13 @@ export class DemoMatchSimulator {
       }
 
       this.ballsAppended += 1;
+      const committedMs = Date.parse(result.ball.timestamp);
+      if (Number.isFinite(committedMs)) {
+        if (this.lastCommittedTimestampMs !== null) {
+          this.lastCommittedIntervalMs = committedMs - this.lastCommittedTimestampMs;
+        }
+        this.lastCommittedTimestampMs = committedMs;
+      }
       this.onBallAppended?.(result);
       return result;
     } catch (error) {
@@ -312,8 +365,8 @@ export class DemoMatchSimulator {
     if (this.running) return;
     this.running = true;
     this.lastActivityAtMs = this.now();
-    // Emit promptly on start, then continue on the configured interval.
-    this.scheduleAfterTick(this.tick());
+    // Emit promptly on start, then maintain start-to-start intervalMs cadence.
+    this.launchScheduledTick();
   }
 
   async stop(): Promise<void> {

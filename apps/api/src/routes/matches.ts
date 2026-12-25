@@ -46,6 +46,7 @@ function hasExplicitDraft(body: SimulateRequest): boolean {
 export function createMatchesRouter(deps: {
   prisma: PrismaClient;
   jwt: JwtHelpers;
+  webPushEnabled?: boolean;
 }): ExpressRouter {
   const router = Router();
   const { requireAuth, requireRole } = createAuthMiddleware({
@@ -148,6 +149,7 @@ export function createMatchesRouter(deps: {
         const result = await appendNextBall(deps.prisma, {
           matchId,
           autoLoop,
+          wicketPushEnabled: deps.webPushEnabled ?? false,
           draft,
         });
 

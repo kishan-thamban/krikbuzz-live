@@ -1,5 +1,6 @@
 export { createPrismaClient, DEFAULT_PG_POOL_OPTIONS } from "./client.js";
 export {
+  advanceAndUpdateMatch,
   advanceMatchNextSeq,
   lockMatchRow,
   type LockedMatchRow,
@@ -23,6 +24,7 @@ export {
 export {
   claimBallOutboxEvents,
   claimNonBallOutboxEvents,
+  claimWicketPushOutboxEvents,
   computeOutboxBackoffSeconds,
   getOutboxEventById,
   listFailedOutboxEvents,
@@ -75,6 +77,21 @@ export {
   type SubmitPredictionInput,
 } from "./predictions.js";
 export {
+  claimWicketPushDelivery,
+  DEFAULT_PUSH_DELIVERY_LEASE_SECONDS,
+  deletePushSubscription,
+  deletePushSubscriptionById,
+  listMatchPushSubscriptions,
+  listUserMatchPushSubscriptions,
+  markWicketPushDeliveryFailed,
+  markWicketPushDeliverySent,
+  MAX_PUSH_SUBSCRIPTIONS_PER_USER_MATCH,
+  PushSubscriptionLimitError,
+  releaseWicketPushDelivery,
+  upsertPushSubscription,
+  type PushSubscriptionRecord,
+} from "./push.js";
+export {
   PrismaClient,
   Prisma,
   MatchStatus,
@@ -83,4 +100,5 @@ export {
   ModerationStatus,
   DismissalType,
   OutboxStatus,
+  PushDeliveryStatus,
 } from "./generated/prisma/client.js";

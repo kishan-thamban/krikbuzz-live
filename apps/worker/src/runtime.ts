@@ -9,6 +9,11 @@ import { Redis } from "ioredis";
 import { CommentaryWorker } from "./commentary.js";
 import type { WorkerEnv } from "./env.js";
 import { OutboxRelay } from "./outboxRelay.js";
+import {
+  createWebPushSender,
+  WicketPushWorker,
+  type WicketPushSender,
+} from "./pushNotifications.js";
 import { DemoMatchSimulator, type SimulatorMetrics } from "./simulator.js";
 
 export const BALL_RETENTION_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -17,6 +22,7 @@ export type WorkerComponent =
   | "simulator"
   | "outbox"
   | "commentary"
+  | "push"
   | "reconciliation"
   | "retention";
 
@@ -51,6 +57,8 @@ export interface StartWorkerRuntimeOptions {
   redis?: Redis;
   /** Optional shared LLM client. */
   llmClient?: LlmClient | null;
+  /** Optional custom push sender (used in tests). */
+  pushSender?: WicketPushSender | null;
   /** Returns true when active viewers (e.g., WebSocket clients) are connected. */
   hasActiveViewers?: () => boolean;
   reconcileIntervalMs?: number;
@@ -163,6 +171,39 @@ export function startWorkerRuntime(
       })
     : null;
 
+  const pushWorker =
+    env.webPush.enabled &&
+    env.webPush.publicKey &&
+    env.webPush.privateKey &&
+    env.webPush.subject
+      ? new WicketPushWorker({
+          prisma,
+          sender:
+            options.pushSender ??
+            createWebPushSender({
+              publicKey: env.webPush.publicKey,
+              privateKey: env.webPush.privateKey,
+              subject: env.webPush.subject,
+            }),
+          pollIntervalMs: env.outboxPollIntervalMs,
+          leaseSeconds: env.outboxLeaseSeconds,
+          maxAttempts: env.outboxMaxAttempts,
+          baseBackoffMs: env.outboxBackoffBaseMs,
+          shouldPoll: () => !isIdle(),
+          onSent: (evt, sentCount, expiredCount) => {
+            console.log(
+              `[push] wicket match=${evt.matchId} seq=${evt.seq} sent=${sentCount} expiredRemoved=${expiredCount}`,
+            );
+          },
+          onError: (err, evt) => {
+            const detail = evt
+              ? `id=${evt.id}: ${err instanceof Error ? err.message : String(err)}`
+              : err;
+            recordError("push", detail);
+          },
+        })
+      : null;
+
   const simulator = new DemoMatchSimulator({
     prisma,
     redis,
@@ -171,17 +212,22 @@ export function startWorkerRuntime(
     lockTtlMs: env.simulatorLockTtlMs,
     idlePauseMs: env.simulatorIdlePauseMs,
     hasActiveViewers: options.hasActiveViewers,
+    wicketPushEnabled: Boolean(pushWorker),
     onBallAppended: ({ ball, scoreboard }) => {
       lastBallSeq = ball.seq;
       const score =
         scoreboard.currentInnings === 1
           ? scoreboard.innings1
           : scoreboard.innings2;
+      const simMetrics = simulator.metrics;
       console.log(
-        `[sim:${ball.matchId}] seq=${ball.seq} cycle=${ball.cycle} inn=${ball.innings} ${ball.over}.${ball.ball}${ball.legalBall ? "" : "*"} runs=${ball.totalRuns}${ball.wicket ? " W" : ""} -> ${score.runs}/${score.wickets} (${score.overs})`,
+        `[sim:${ball.matchId}] seq=${ball.seq} cycle=${ball.cycle} inn=${ball.innings} ${ball.over}.${ball.ball}${ball.legalBall ? "" : "*"} runs=${ball.totalRuns}${ball.wicket ? " W" : ""} -> ${score.runs}/${score.wickets} (${score.overs}) [startDt=${simMetrics.lastTickStartIntervalMs ?? "n/a"}ms commitDt=${simMetrics.lastCommittedIntervalMs ?? "n/a"}ms prevTick=${simMetrics.lastTickDurationMs ?? "n/a"}ms]`,
       );
       relay.nudge();
       commentaryWorker?.nudge();
+      if (ball.wicket) {
+        pushWorker?.nudge();
+      }
     },
     onError: (err) => {
       recordError("simulator", err);
@@ -284,9 +330,10 @@ export function startWorkerRuntime(
   relay.start({ enableTimer: false });
   startRelayLoop();
   commentaryWorker?.start();
+  pushWorker?.start();
   simulator.start();
   console.log(
-    `Krikbuzz Live Worker started (demo="${env.demoMatchId}", sim=${env.simulatorIntervalMs}ms, lockTtl=${env.simulatorLockTtlMs}ms, idlePause=${env.simulatorIdlePauseMs}ms, outboxPoll=${env.outboxPollIntervalMs}ms, reconcile=${reconcileIntervalMs}ms, commentary=${commentaryWorker ? "enabled" : "disabled"}, ballRetention=${env.ballRetention.enabled ? "enabled" : "disabled"}).`,
+    `Krikbuzz Live Worker started (demo="${env.demoMatchId}", sim=${env.simulatorIntervalMs}ms, lockTtl=${env.simulatorLockTtlMs}ms, idlePause=${env.simulatorIdlePauseMs}ms, outboxPoll=${env.outboxPollIntervalMs}ms, reconcile=${reconcileIntervalMs}ms, commentary=${commentaryWorker ? "enabled" : "disabled"}, wicketPush=${pushWorker ? "enabled" : "disabled"}, ballRetention=${env.ballRetention.enabled ? "enabled" : "disabled"}).`,
   );
 
   const notifyActivity = (): void => {
@@ -295,6 +342,7 @@ export function startWorkerRuntime(
     if (wasPaused) {
       relay.nudge();
       commentaryWorker?.nudge();
+      pushWorker?.nudge();
       void runReconciliation(true);
     }
   };
@@ -315,6 +363,7 @@ export function startWorkerRuntime(
     }
     await simulator.stop();
     await commentaryWorker?.stop();
+    await pushWorker?.stop();
     await relay.stop();
     if (ownsLlm) {
       await llmClient?.close?.().catch(() => undefined);

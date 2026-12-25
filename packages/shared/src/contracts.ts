@@ -156,9 +156,77 @@ export const capabilitiesResponseSchema = z.object({
   chatModeration: z.boolean(),
   askMatch: z.boolean(),
   commentary: z.boolean(),
+  wicketPush: z.boolean().optional(),
 });
 
 export type CapabilitiesResponse = z.infer<typeof capabilitiesResponseSchema>;
+
+const BASE64URL_REGEX = /^[A-Za-z0-9_-]+=*$/;
+
+export const pushSubscriptionSchema = z.object({
+  endpoint: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2048)
+    .refine((value) => {
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === "https:" && parsed.hostname.length > 0;
+      } catch {
+        return false;
+      }
+    }, "Push endpoint must be a valid HTTPS URL"),
+  keys: z.object({
+    p256dh: z
+      .string()
+      .trim()
+      .min(20)
+      .max(256)
+      .regex(BASE64URL_REGEX, "Invalid p256dh key encoding"),
+    auth: z
+      .string()
+      .trim()
+      .min(8)
+      .max(128)
+      .regex(BASE64URL_REGEX, "Invalid auth key encoding"),
+  }),
+});
+
+export type PushSubscriptionInput = z.infer<typeof pushSubscriptionSchema>;
+
+export const pushUnsubscribeSchema = z.object({
+  endpoint: z.string().trim().min(1).max(2048),
+});
+
+export type PushUnsubscribeInput = z.infer<typeof pushUnsubscribeSchema>;
+
+export const pushConfigResponseSchema = z.object({
+  enabled: z.boolean(),
+  publicKey: z.string().min(1).nullable(),
+});
+
+export type PushConfigResponse = z.infer<typeof pushConfigResponseSchema>;
+
+export const wicketPushPayloadSchema = z.object({
+  type: z.literal("wicket_push"),
+  eventId: z.string().trim().min(1).max(200),
+  matchId: z.string().trim().min(1).max(128),
+  matchName: z.string().trim().min(1).max(200),
+  seq: z.number().int().min(1),
+  innings: z.union([z.literal(1), z.literal(2)]),
+  over: z.number().int().min(0),
+  ball: z.number().int().min(1),
+  battingTeam: z.string().min(1),
+  bowlingTeam: z.string().min(1),
+  batter: z.string().min(1),
+  bowler: z.string().min(1),
+  dismissalType: dismissalTypeSchema.nullable().optional(),
+  dismissedBatter: z.string().min(1).nullable().optional(),
+  score: z.string().min(1).max(64),
+});
+
+export type WicketPushPayload = z.infer<typeof wicketPushPayloadSchema>;
 
 export const matchIdParamSchema = z.object({
   id: z.string().trim().min(1).max(128),

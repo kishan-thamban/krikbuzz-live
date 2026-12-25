@@ -45,6 +45,13 @@ const workerEnvSchema = z.object({
   LLM_REASONING_EFFORT: z
     .enum(["none", "minimal", "low", "medium", "high"])
     .optional(),
+  WEB_PUSH_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  VAPID_PUBLIC_KEY: z.string().trim().min(1).optional(),
+  VAPID_PRIVATE_KEY: z.string().trim().min(1).optional(),
+  VAPID_SUBJECT: z.string().trim().min(1).optional(),
 });
 
 export interface WorkerEnv {
@@ -80,6 +87,12 @@ export interface WorkerEnv {
     readonly timeoutMs: number;
     readonly reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
   } | null;
+  readonly webPush: {
+    readonly enabled: boolean;
+    readonly publicKey: string | null;
+    readonly privateKey: string | null;
+    readonly subject: string | null;
+  };
 }
 
 export function loadWorkerEnv(
@@ -139,6 +152,34 @@ export function loadWorkerEnv(
     );
   }
 
+  let webPush: WorkerEnv["webPush"] = Object.freeze({
+    enabled: false,
+    publicKey: null,
+    privateKey: null,
+    subject: null,
+  });
+  if (data.WEB_PUSH_ENABLED) {
+    if (!data.VAPID_PUBLIC_KEY || !data.VAPID_PRIVATE_KEY || !data.VAPID_SUBJECT) {
+      throw new Error(
+        "Invalid worker environment: WEB_PUSH_ENABLED=true requires VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT",
+      );
+    }
+    if (
+      !data.VAPID_SUBJECT.startsWith("mailto:") &&
+      !data.VAPID_SUBJECT.startsWith("https://")
+    ) {
+      throw new Error(
+        "Invalid worker environment: VAPID_SUBJECT must start with mailto: or https://",
+      );
+    }
+    webPush = Object.freeze({
+      enabled: true,
+      publicKey: data.VAPID_PUBLIC_KEY,
+      privateKey: data.VAPID_PRIVATE_KEY,
+      subject: data.VAPID_SUBJECT,
+    });
+  }
+
   return Object.freeze({
     nodeEnv: data.NODE_ENV,
     databaseUrl: data.DATABASE_URL,
@@ -166,5 +207,6 @@ export function loadWorkerEnv(
       retryBaseMs: data.COMMENTARY_RETRY_BASE_MS,
     }),
     llm,
+    webPush,
   });
 }

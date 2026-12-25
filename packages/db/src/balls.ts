@@ -5,6 +5,7 @@ import {
   finalizeAndValidateDelivery,
   generateSimulatedDelivery,
   getBallEventKey,
+  getWicketPushEventKey,
   MAX_BALLS_PAGE_SIZE,
   OUTBOX_EVENT_TYPES,
   type BallEvent,
@@ -23,7 +24,7 @@ import {
   type Prisma,
   type PrismaClient,
 } from "./generated/prisma/client.js";
-import { advanceMatchNextSeq, lockMatchRow } from "./matchLock.js";
+import { advanceAndUpdateMatch, lockMatchRow } from "./matchLock.js";
 import { settleOverPredictionsInTx } from "./predictions.js";
 
 export function toBallEvent(ball: Ball): BallEvent {
@@ -73,7 +74,19 @@ export interface MatchScoreboardView extends MatchSummary {
 }
 
 function toMatchScoreboardView(
-  match: Match,
+  match: Pick<
+    Match,
+    | "id"
+    | "name"
+    | "status"
+    | "teamA"
+    | "teamB"
+    | "oversLimit"
+    | "cycle"
+    | "nextSeq"
+    | "competition"
+    | "startTime"
+  >,
   state: DerivedMatchState,
 ): MatchScoreboardView {
   return {
@@ -257,6 +270,8 @@ export class MatchCompletedError extends Error {
 export interface AppendDeliveryOptions {
   matchId: string;
   autoLoop: boolean;
+  /** Enqueues a non-ball WICKET_PUSH outbox event on genuine wickets only when true (default: false). */
+  wicketPushEnabled?: boolean;
   /** Optional explicit draft (validated via shared cricket rules); otherwise generated. */
   draft?: DeliveryDraft;
   rng?: () => number;
@@ -283,13 +298,6 @@ export async function appendNextBall(
       throw new MatchNotFoundError(options.matchId);
     });
 
-    const matchMeta = await tx.match.findUnique({
-      where: { id: options.matchId },
-    });
-    if (!matchMeta) {
-      throw new MatchNotFoundError(options.matchId);
-    }
-
     const ballsInCycle = await tx.ball.findMany({
       where: { matchId: options.matchId, cycle: locked.cycle },
       orderBy: { seq: "asc" },
@@ -298,8 +306,8 @@ export async function appendNextBall(
     const preState = deriveMatchState({
       cycle: locked.cycle,
       oversLimit: locked.oversLimit,
-      teamA: matchMeta.teamA,
-      teamB: matchMeta.teamB,
+      teamA: locked.teamA,
+      teamB: locked.teamB,
       status: dbToMatchStatus(locked.status),
       ballsInCycle: ballsInCycle.map(toBallEvent),
       autoLoop: options.autoLoop,
@@ -373,8 +381,8 @@ export async function appendNextBall(
     const postState = deriveMatchState({
       cycle: preState.cycle,
       oversLimit: locked.oversLimit,
-      teamA: matchMeta.teamA,
-      teamB: matchMeta.teamB,
+      teamA: locked.teamA,
+      teamB: locked.teamB,
       status: dbToMatchStatus(locked.status),
       ballsInCycle: updatedCycleBalls,
       autoLoop: false,
@@ -385,30 +393,68 @@ export async function appendNextBall(
         ? MatchStatus.COMPLETED
         : MatchStatus.LIVE;
 
-    await advanceMatchNextSeq(tx, options.matchId, seq);
-
-    const updatedMatch = await tx.match.update({
-      where: { id: options.matchId },
-      data: {
-        cycle: preState.cycle,
-        status: nextDbStatus,
-      },
+    const updatedMatch = await advanceAndUpdateMatch(tx, {
+      matchId: options.matchId,
+      expectedNextSeq: seq,
+      cycle: preState.cycle,
+      status: nextDbStatus,
     });
+
+    // Atomically queue a non-ball WICKET_PUSH outbox event for genuine wickets
+    // ONLY when Web Push is explicitly enabled. Using seq=null ensures push
+    // delivery never blocks BALL_COMMITTED ordering or adds Redis pub/sub traffic.
+    if (ballEvent.wicket && options.wicketPushEnabled) {
+      const scoreObj =
+        preState.innings === 1 ? postState.innings1 : postState.innings2;
+      await tx.outboxEvent.create({
+        data: {
+          matchId: options.matchId,
+          eventType: OUTBOX_EVENT_TYPES.WICKET_PUSH,
+          aggregateId: createdBall.id,
+          seq: null,
+          payload: {
+            type: "wicket_push",
+            eventId: getWicketPushEventKey(options.matchId, seq),
+            matchId: options.matchId,
+            matchName: updatedMatch.name,
+            seq,
+            innings: ballEvent.innings,
+            over: ballEvent.over,
+            ball: ballEvent.ball,
+            battingTeam: ballEvent.battingTeam,
+            bowlingTeam: ballEvent.bowlingTeam,
+            batter: ballEvent.batter,
+            bowler: ballEvent.bowler,
+            dismissalType: ballEvent.dismissalType ?? null,
+            dismissedBatter: ballEvent.dismissedBatter ?? null,
+            score: `${scoreObj.runs}/${scoreObj.wickets} (${scoreObj.overs})`,
+          } as unknown as Prisma.InputJsonValue,
+          status: OutboxStatus.PENDING,
+          attempts: 0,
+        },
+      });
+    }
 
     // Automatically settle predictions when an over completes (6 legal balls)
     // or the innings/cycle ends early (all-out / target chased).
-    const legalBallsInOver = updatedCycleBalls.filter(
-      (b) => b.innings === preState.innings && b.over === preState.over && b.legalBall,
-    ).length;
+    const currentOverBalls = updatedCycleBalls.filter(
+      (b) => b.innings === preState.innings && b.over === preState.over,
+    );
+    const legalBallsInOver = currentOverBalls.filter((b) => b.legalBall).length;
     const innings1JustFinished = preState.innings === 1 && postState.innings === 2;
     const cycleJustCompleted = postState.isCycleComplete;
 
     if (legalBallsInOver >= 6 || innings1JustFinished || cycleJustCompleted) {
+      const precomputedActualRuns = currentOverBalls.reduce(
+        (sum, b) => sum + b.totalRuns,
+        0,
+      );
       await settleOverPredictionsInTx(tx, {
         matchId: options.matchId,
         cycle: preState.cycle,
         innings: preState.innings,
         over: preState.over,
+        precomputedActualRuns,
       });
     }
 

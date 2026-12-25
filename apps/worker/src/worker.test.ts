@@ -966,4 +966,28 @@ describe("demo simulator and transactional outbox relay", () => {
     expect(circAfter?.attempts).toBe(1);
     expect(circAfter?.lastError).toMatch(/circular/i);
   });
+
+  it("tracks lastCommittedIntervalMs across real persisted sequential ticks", async () => {
+    const sim = new DemoMatchSimulator({
+      prisma,
+      redis,
+      matchId,
+      intervalMs: 1000,
+      lockTtlMs: 30_000,
+      idlePauseMs: 0,
+      ownerId: "commit-metrics-test",
+      rng: () => 0.1,
+    });
+
+    const first = await sim.tick();
+    await new Promise((r) => setTimeout(r, 40));
+    const second = await sim.tick();
+    await sim.stop();
+
+    expect(first?.ball.seq).toBe(1);
+    expect(second?.ball.seq).toBe(2);
+    expect(sim.metrics.lastCommittedIntervalMs).not.toBeNull();
+    expect(sim.metrics.lastCommittedIntervalMs!).toBeGreaterThanOrEqual(30);
+    expect(sim.metrics.idlePauses).toBe(0);
+  });
 });

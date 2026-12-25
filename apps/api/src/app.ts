@@ -16,6 +16,7 @@ import { createChatRouter } from "./routes/chat.js";
 import { createHealthRouter, type HealthWorkerStatus } from "./routes/health.js";
 import { createMatchesRouter } from "./routes/matches.js";
 import { createPredictionsRouter } from "./routes/predictions.js";
+import { createPushRouter } from "./routes/push.js";
 import { AskMatchService } from "./services/ask.js";
 import {
   createModerationProvider,
@@ -103,6 +104,7 @@ export function createApp(deps: AppDependencies): Express {
       chatModeration: moderationProvider.name !== "unconfigured",
       askMatch: askService.isConfigured(),
       commentary: Boolean(deps.commentaryEnabled),
+      wicketPush: deps.env.webPush.enabled,
     });
   });
 
@@ -123,8 +125,22 @@ export function createApp(deps: AppDependencies): Express {
     });
   }
 
-  app.use(createMatchesRouter({ prisma: deps.prisma, jwt }));
+  app.use(
+    createMatchesRouter({
+      prisma: deps.prisma,
+      jwt,
+      webPushEnabled: deps.env.webPush.enabled,
+    }),
+  );
   app.use(createPredictionsRouter({ prisma: deps.prisma, jwt }));
+  app.use(
+    createPushRouter({
+      prisma: deps.prisma,
+      redis: deps.redis,
+      jwt,
+      webPush: deps.env.webPush,
+    }),
+  );
   app.use(
     createChatRouter({
       prisma: deps.prisma,

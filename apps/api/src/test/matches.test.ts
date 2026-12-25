@@ -138,9 +138,10 @@ describe("match APIs, scoring, sequencing, and rollback", () => {
       overs: "0.0",
     });
 
-    // Outbox event committed atomically in the same transaction
+    // Web Push is disabled by default -> only BALL_COMMITTED is created (no WICKET_PUSH).
     const outbox = await ctx.prisma.outboxEvent.findMany({
       where: { matchId: "demo" },
+      orderBy: { eventType: "asc" },
     });
     expect(outbox).toHaveLength(1);
     expect(outbox[0]).toMatchObject({
@@ -148,6 +149,38 @@ describe("match APIs, scoring, sequencing, and rollback", () => {
       seq: 1,
       status: OutboxStatus.PENDING,
     });
+
+    // When Web Push is explicitly enabled -> wicket creates both BALL_COMMITTED and WICKET_PUSH atomically.
+    const pushEnabledCtx = createTestContext({
+      WEB_PUSH_ENABLED: "true",
+      VAPID_PUBLIC_KEY: "test-pub",
+      VAPID_PRIVATE_KEY: "test-priv",
+      VAPID_SUBJECT: "mailto:test@krikbuzz.example",
+    });
+    try {
+      const pushApp = createApp(pushEnabledCtx);
+      const pushRes = await request(pushApp)
+        .post("/api/matches/demo/simulate")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({
+          runs: 0,
+          wicket: true,
+          dismissalType: "BOWLED",
+          dismissedBatter: "Rohit Sharma",
+        });
+      expect(pushRes.status).toBe(201);
+      const pushOutbox = await ctx.prisma.outboxEvent.findMany({
+        where: { matchId: "demo", eventType: "WICKET_PUSH" },
+      });
+      expect(pushOutbox).toHaveLength(1);
+      expect(pushOutbox[0]).toMatchObject({
+        eventType: "WICKET_PUSH",
+        seq: null,
+        status: OutboxStatus.PENDING,
+      });
+    } finally {
+      await pushEnabledCtx.cleanup();
+    }
   });
 
   it("returns balls strictly after since in ascending seq order", async () => {

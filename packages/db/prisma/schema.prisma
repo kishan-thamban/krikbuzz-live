@@ -48,6 +48,12 @@ enum OutboxStatus {
   FAILED
 }
 
+enum PushDeliveryStatus {
+  PROCESSING
+  SENT
+  FAILED
+}
+
 model User {
   id           String        @id @default(cuid())
   name         String
@@ -56,8 +62,9 @@ model User {
   role         UserRole      @default(FAN)
   tokenVersion Int           @default(0)
   createdAt    DateTime      @default(now())
-  predictions  Prediction[]
-  messages     ChatMessage[]
+  predictions       Prediction[]
+  messages          ChatMessage[]
+  pushSubscriptions PushSubscription[]
 }
 
 model Match {
@@ -77,7 +84,8 @@ model Match {
   balls        Ball[]
   predictions  Prediction[]
   messages     ChatMessage[]
-  outboxEvents OutboxEvent[]
+  outboxEvents      OutboxEvent[]
+  pushSubscriptions PushSubscription[]
 
   @@index([status, startTime])
 }
@@ -176,4 +184,40 @@ model OutboxEvent {
   @@index([status, availableAt, createdAt])
   @@index([status, leaseExpiresAt])
   @@index([matchId, seq, status])
+}
+
+model PushSubscription {
+  id         String         @id @default(cuid())
+  userId     String
+  matchId    String
+  endpoint   String
+  p256dh     String
+  auth       String
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  match      Match          @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  deliveries PushDelivery[]
+
+  @@unique([matchId, endpoint])
+  @@index([matchId])
+  @@index([userId])
+}
+
+model PushDelivery {
+  id             String             @id @default(cuid())
+  matchId        String
+  seq            Int
+  subscriptionId String
+  status         PushDeliveryStatus @default(PROCESSING)
+  leaseOwner     String?
+  leaseExpiresAt DateTime?
+  sentAt         DateTime?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  subscription   PushSubscription   @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, seq, subscriptionId])
+  @@index([matchId, seq])
+  @@index([status, leaseExpiresAt])
 }

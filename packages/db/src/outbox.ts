@@ -76,8 +76,9 @@ export async function claimBallOutboxEvents(
 }
 
 /**
- * Concurrency-safe claim for independent non-ball events (seq IS NULL).
- * Claimed in FIFO order without blocking or being blocked by ball sequences.
+ * Concurrency-safe claim for independent non-ball events (seq IS NULL) published
+ * to Redis pub/sub. Excludes `WICKET_PUSH`, which is drained directly by the
+ * Web Push worker without extra Redis pub/sub traffic.
  */
 export async function claimNonBallOutboxEvents(
   prisma: PrismaClient,
@@ -88,6 +89,53 @@ export async function claimNonBallOutboxEvents(
       SELECT o."id"
       FROM "OutboxEvent" o
       WHERE o."seq" IS NULL
+        AND o."eventType" <> 'WICKET_PUSH'
+        AND (
+          (o."status" = 'PENDING' AND o."availableAt" <= NOW())
+          OR (o."status" = 'PROCESSING' AND o."leaseExpiresAt" < NOW())
+        )
+      ORDER BY o."createdAt" ASC, o."id" ASC
+      LIMIT ${options.limit}
+      FOR UPDATE OF o SKIP LOCKED
+    )
+    UPDATE "OutboxEvent" o
+    SET
+      "status" = 'PROCESSING',
+      "leaseOwner" = ${options.workerId},
+      "leaseExpiresAt" = NOW() + make_interval(secs => ${options.leaseSeconds}),
+      "attempts" = o."attempts" + 1
+    FROM candidate
+    WHERE o."id" = candidate."id"
+    RETURNING
+      o."id",
+      o."matchId",
+      o."eventType",
+      o."aggregateId",
+      o."seq",
+      o."payload",
+      o."status",
+      o."attempts",
+      o."leaseOwner",
+      o."leaseExpiresAt",
+      o."createdAt"
+  `;
+}
+
+/**
+ * Concurrency-safe claim for `WICKET_PUSH` outbox events drained directly by
+ * the VAPID Web Push worker. Uses the exact same lease/attempt fencing semantics
+ * as other outbox claimers without blocking ball delivery or touching Redis.
+ */
+export async function claimWicketPushOutboxEvents(
+  prisma: PrismaClient,
+  options: ClaimOutboxOptions,
+): Promise<ClaimedOutboxEvent[]> {
+  return prisma.$queryRaw<ClaimedOutboxEvent[]>`
+    WITH candidate AS (
+      SELECT o."id"
+      FROM "OutboxEvent" o
+      WHERE o."seq" IS NULL
+        AND o."eventType" = 'WICKET_PUSH'
         AND (
           (o."status" = 'PENDING' AND o."availableAt" <= NOW())
           OR (o."status" = 'PROCESSING' AND o."leaseExpiresAt" < NOW())

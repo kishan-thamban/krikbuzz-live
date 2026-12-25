@@ -482,6 +482,7 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
       chatModeration: false,
       askMatch: false,
       commentary: false,
+      wicketPush: false,
     });
 
     const fakeLlm = makeFakeLlm(async () => '{"allowed":true}');
@@ -497,11 +498,13 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
       chatModeration: true,
       askMatch: true,
       commentary: true,
+      wicketPush: false,
     });
     expect(Object.keys(onRes.body).sort()).toEqual([
       "askMatch",
       "chatModeration",
       "commentary",
+      "wicketPush",
     ]);
   });
 

@@ -85,6 +85,13 @@ const rawEnvSchema = z.object({
     .enum(["true", "false"])
     .default("false")
     .transform((v) => v === "true"),
+  WEB_PUSH_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  VAPID_PUBLIC_KEY: z.string().trim().min(1).optional(),
+  VAPID_PRIVATE_KEY: z.string().trim().min(1).optional(),
+  VAPID_SUBJECT: z.string().trim().min(1).optional(),
   EMBED_WORKER: z
     .enum(["true", "false"])
     .default("false")
@@ -127,6 +134,12 @@ export interface AppEnv {
     readonly dailyLimit: number;
   };
   readonly commentaryEnabled: boolean;
+  readonly webPush: {
+    readonly enabled: boolean;
+    readonly publicKey: string | null;
+    readonly privateKey: string | null;
+    readonly subject: string | null;
+  };
   readonly embedWorker: boolean;
 }
 
@@ -219,6 +232,34 @@ export function loadEnv(
     );
   }
 
+  let webPush: AppEnv["webPush"] = Object.freeze({
+    enabled: false,
+    publicKey: null,
+    privateKey: null,
+    subject: null,
+  });
+  if (data.WEB_PUSH_ENABLED) {
+    if (!data.VAPID_PUBLIC_KEY || !data.VAPID_PRIVATE_KEY || !data.VAPID_SUBJECT) {
+      throw new Error(
+        "Invalid environment configuration: WEB_PUSH_ENABLED=true requires VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT",
+      );
+    }
+    if (
+      !data.VAPID_SUBJECT.startsWith("mailto:") &&
+      !data.VAPID_SUBJECT.startsWith("https://")
+    ) {
+      throw new Error(
+        "Invalid environment configuration: VAPID_SUBJECT must start with mailto: or https://",
+      );
+    }
+    webPush = Object.freeze({
+      enabled: true,
+      publicKey: data.VAPID_PUBLIC_KEY,
+      privateKey: data.VAPID_PRIVATE_KEY,
+      subject: data.VAPID_SUBJECT,
+    });
+  }
+
   return Object.freeze({
     nodeEnv: data.NODE_ENV,
     port: data.PORT,
@@ -247,6 +288,7 @@ export function loadEnv(
       dailyLimit: data.ASK_DAILY_LIMIT,
     }),
     commentaryEnabled: data.COMMENTARY_ENABLED,
+    webPush,
     embedWorker: data.EMBED_WORKER,
   });
 }

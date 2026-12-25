@@ -3,6 +3,7 @@ export const OUTBOX_EVENT_TYPES = {
   COMMENTARY_UPDATED: "COMMENTARY_UPDATED",
   CHAT_APPROVED: "CHAT_APPROVED",
   PREDICTIONS_SETTLED: "PREDICTIONS_SETTLED",
+  WICKET_PUSH: "WICKET_PUSH",
 } as const;
 
 export type OutboxEventType =
@@ -40,4 +41,8 @@ export function getLeaderboardEventKey(
 
 export function getCommentaryEventKey(matchId: string, seq: number): string {
   return `commentary:${matchId}:${seq}`;
+}
+
+export function getWicketPushEventKey(matchId: string, seq: number): string {
+  return `wicket-push:${matchId}:${seq}`;
 }
