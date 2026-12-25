@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import webpush from "web-push";
+import { sendNotification, setVapidDetails } from "web-push";
 import {
   claimWicketPushDelivery,
   claimWicketPushOutboxEvents,
@@ -58,11 +58,11 @@ export function createWebPushSender(vapid: {
   privateKey: string;
   subject: string;
 }): WicketPushSender {
-  webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+  setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
 
   return {
     async send(subscription, message) {
-      await webpush.sendNotification(
+      await sendNotification(
         {
           endpoint: subscription.endpoint,
           keys: {

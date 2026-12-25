@@ -1,4 +1,8 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { config as loadDotenv } from "dotenv";
+import { generateVAPIDKeys } from "web-push";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appendNextBall,
@@ -16,6 +20,7 @@ import {
 import { OUTBOX_EVENT_TYPES } from "@krikbuzz/shared";
 import { loadWorkerEnv } from "./env.js";
 import {
+  createWebPushSender,
   WicketPushWorker,
   type WicketPushMessage,
   type WicketPushSender,
@@ -518,5 +523,29 @@ describe("WicketPushWorker and WICKET_PUSH outbox pipeline", () => {
     const row = await prisma.outboxEvent.findUnique({ where: { id: bad.id } });
     expect(row?.status).toBe(OutboxStatus.FAILED);
     expect(row?.attempts).toBe(1);
+  });
+
+  it("loads pushNotifications via native Node ESM and initializes createWebPushSender with named web-push exports", () => {
+    const keys = generateVAPIDKeys();
+    const sender = createWebPushSender({
+      publicKey: keys.publicKey,
+      privateKey: keys.privateKey,
+      subject: "mailto:test@krikbuzz.example",
+    });
+    expect(typeof sender.send).toBe("function");
+
+    const distEntry = pathToFileURL(
+      path.resolve(process.cwd(), "dist/pushNotifications.js"),
+    ).href;
+    const output = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const mod = await import(${JSON.stringify(distEntry)}); if (typeof mod.createWebPushSender !== "function" || typeof mod.WicketPushWorker !== "function") { process.exit(1); } console.log("ok");`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(output.trim()).toBe("ok");
   });
 });
