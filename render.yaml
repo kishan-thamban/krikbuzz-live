@@ -48,8 +48,9 @@ services:
       # Exact Vercel production origin (e.g., https://krikbuzz-live.vercel.app), no trailing slash.
       - key: CORS_ORIGIN
         sync: false
-      # Simulator tuned to 3000ms (spec minimum) with 30s lock TTL (renews every ~15s)
-      # and 5-min idle pause so Neon scales to zero when nobody is watching.
+      # Simulator runs on a 3000ms start-to-start deadline with 30s lock TTL
+      # (renews every ~15s) and 5-min idle pause so Neon scales to zero and
+      # Upstash stays within its 500k commands/month free tier when nobody is watching.
       - key: DEMO_MATCH_ID
         value: demo
       - key: SIMULATOR_INTERVAL_MS
@@ -100,3 +101,14 @@ services:
         value: "10"
       - key: ASK_RATE_WINDOW_SEC
         value: "60"
+      # Optional standard Web Push (VAPID) for background wicket notifications.
+      # Keep disabled until VAPID keys are generated (`npx web-push generate-vapid-keys`)
+      # and entered in the Render dashboard.
+      - key: WEB_PUSH_ENABLED
+        value: "false"
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false

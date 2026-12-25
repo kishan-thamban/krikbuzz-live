@@ -132,3 +132,29 @@ Render environment variables to enable **Moderation + Ask Match only** (leave `C
 - [ ] After 5 min with no viewers, `worker.paused` flips to `true` and Neon can scale to zero.
 - [ ] Opening `/matches/demo` resumes simulation cleanly from PostgreSQL without losing `seq`.
 - [ ] Smoke-test user cleaned up after testing.
+
+## Optional: Background Wicket Push Notifications (VAPID, $0/month)
+
+Standard browser Web Push is implemented and **disabled by default** (`WEB_PUSH_ENABLED=false`). No paid notification provider is required.
+
+### Generate VAPID keys securely (locally, never commit them)
+
+```powershell
+npx web-push generate-vapid-keys
+```
+
+### Enable in Render (only when approved)
+
+Set these environment variables in the Render dashboard (`VAPID_PRIVATE_KEY` must remain secret):
+
+| Variable | Value |
+| --- | --- |
+| `WEB_PUSH_ENABLED` | `true` |
+| `VAPID_PUBLIC_KEY` | Generated public key (safe to expose via `/api/push/config`) |
+| `VAPID_PRIVATE_KEY` | Generated private key (**secret** — never commit or expose) |
+| `VAPID_SUBJECT` | `mailto:you@example.com` or your `https://` app URL |
+
+Note:
+- Run both additive Prisma migrations (`20261225113000_add_web_push` and `20261225114500_push_delivery_lease`) before enabling (`prisma migrate deploy` runs automatically on Render startup via `startCommand`).
+- While `WEB_PUSH_ENABLED=false`, `GET /api/push/config` returns `{ "enabled": false, "publicKey": null }`, `POST /api/matches/:id/push-subscriptions` returns `503`, and the frontend never requests notification permission.
+- Expired/revoked browser endpoints (`404` / `410`) are automatically deleted from PostgreSQL by the worker.
