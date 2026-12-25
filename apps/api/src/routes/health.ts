@@ -17,6 +17,10 @@ export interface HealthWorkerStatus {
     idlePauses: number;
     idleResumes: number;
     matchRecoveries: number;
+    lastTickDurationMs?: number | null;
+    lastTickStartIntervalMs?: number | null;
+    lastCommittedIntervalMs?: number | null;
+    slowTicks?: number;
     outboxPolls: number;
     outboxPublished: number;
     reconcileRuns: number;

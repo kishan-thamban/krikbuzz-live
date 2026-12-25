@@ -102,14 +102,6 @@ export async function submitPrediction(
       throw new MatchNotFoundError(input.matchId);
     });
 
-    const matchMeta = await tx.match.findUnique({
-      where: { id: input.matchId },
-      select: { teamA: true, teamB: true },
-    });
-    if (!matchMeta) {
-      throw new MatchNotFoundError(input.matchId);
-    }
-
     if (input.over < 0 || input.over >= locked.oversLimit) {
       throw new InvalidPredictionOverError(
         `Over ${input.over} is out of range for match overs limit ${locked.oversLimit}`,
@@ -124,8 +116,8 @@ export async function submitPrediction(
     const state = deriveMatchState({
       cycle: locked.cycle,
       oversLimit: locked.oversLimit,
-      teamA: matchMeta.teamA,
-      teamB: matchMeta.teamB,
+      teamA: locked.teamA,
+      teamB: locked.teamB,
       status: dbToMatchStatus(locked.status),
       ballsInCycle: ballsInCycle.map(toBallEvent),
       autoLoop: false,
@@ -223,21 +215,27 @@ export async function settleOverPredictionsInTx(
     cycle: number;
     innings: Innings;
     over: number;
+    /** Optional runs total computed from locked in-tx cycle balls to avoid a redundant Ball query. */
+    precomputedActualRuns?: number;
   },
 ): Promise<SettlementResult> {
-  const overBalls = await tx.ball.findMany({
-    where: {
-      matchId: params.matchId,
-      cycle: params.cycle,
-      innings: params.innings,
-      over: params.over,
-    },
-    select: {
-      totalRuns: true,
-    },
-  });
-
-  const actualRuns = overBalls.reduce((sum, b) => sum + b.totalRuns, 0);
+  let actualRuns: number;
+  if (params.precomputedActualRuns !== undefined) {
+    actualRuns = params.precomputedActualRuns;
+  } else {
+    const overBalls = await tx.ball.findMany({
+      where: {
+        matchId: params.matchId,
+        cycle: params.cycle,
+        innings: params.innings,
+        over: params.over,
+      },
+      select: {
+        totalRuns: true,
+      },
+    });
+    actualRuns = overBalls.reduce((sum, b) => sum + b.totalRuns, 0);
+  }
   const actualBucket = runsToBucket(actualRuns);
   const actualBucketDb = bucketToDb(actualBucket);
 
@@ -335,11 +333,6 @@ export async function reconcileUnsettledOvers(
     try {
       const settled = await prisma.$transaction(async (tx) => {
         const locked = await lockMatchRow(tx, group.matchId);
-        const matchMeta = await tx.match.findUnique({
-          where: { id: group.matchId },
-          select: { teamA: true, teamB: true },
-        });
-        if (!matchMeta) return 0;
 
         const cycleBalls = await tx.ball.findMany({
           where: { matchId: group.matchId, cycle: group.cycle },
@@ -357,8 +350,8 @@ export async function reconcileUnsettledOvers(
         const state = deriveMatchState({
           cycle: group.cycle,
           oversLimit: locked.oversLimit,
-          teamA: matchMeta.teamA,
-          teamB: matchMeta.teamB,
+          teamA: locked.teamA,
+          teamB: locked.teamB,
           status: dbToMatchStatus(locked.status),
           ballsInCycle: cycleBalls.map(toBallEvent),
           autoLoop: false,
@@ -378,6 +371,7 @@ export async function reconcileUnsettledOvers(
           cycle: group.cycle,
           innings: group.innings as Innings,
           over: group.over,
+          precomputedActualRuns: overBalls.reduce((sum, b) => sum + b.totalRuns, 0),
         });
         return result.settledCount;
       });
