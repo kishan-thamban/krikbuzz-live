@@ -73,8 +73,14 @@ const rawEnvSchema = z.object({
   LLM_API_KEY: z.string().trim().min(1).optional(),
   LLM_MODEL: z.string().trim().min(1).optional(),
   LLM_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
+  LLM_REASONING_EFFORT: z
+    .enum(["none", "minimal", "low", "medium", "high"])
+    .optional(),
+  LLM_RPM_LIMIT: z.coerce.number().int().min(1).default(12),
+  LLM_DAILY_LIMIT: z.coerce.number().int().min(1).default(450),
   ASK_RATE_LIMIT: z.coerce.number().int().min(1).default(10),
   ASK_RATE_WINDOW_SEC: z.coerce.number().int().min(1).default(60),
+  ASK_DAILY_LIMIT: z.coerce.number().int().min(1).default(200),
   COMMENTARY_ENABLED: z
     .enum(["true", "false"])
     .default("false")
@@ -90,6 +96,7 @@ export interface LlmEnvConfig {
   readonly apiKey: string;
   readonly model: string;
   readonly timeoutMs: number;
+  readonly reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
 }
 
 export interface AppEnv {
@@ -110,9 +117,14 @@ export interface AppEnv {
   readonly moderationProvider: "unconfigured" | "llm";
   readonly moderationTimeoutMs: number;
   readonly llm: LlmEnvConfig | null;
+  readonly llmRateLimit: {
+    readonly rpmLimit: number;
+    readonly dailyLimit: number;
+  };
   readonly askRateLimit: {
     readonly limit: number;
     readonly windowSeconds: number;
+    readonly dailyLimit: number;
   };
   readonly commentaryEnabled: boolean;
   readonly embedWorker: boolean;
@@ -195,6 +207,9 @@ export function loadEnv(
       apiKey: data.LLM_API_KEY,
       model: data.LLM_MODEL,
       timeoutMs: data.LLM_TIMEOUT_MS,
+      ...(data.LLM_REASONING_EFFORT !== undefined
+        ? { reasoningEffort: data.LLM_REASONING_EFFORT }
+        : {}),
     });
   }
 
@@ -222,9 +237,14 @@ export function loadEnv(
     moderationProvider: data.MODERATION_PROVIDER,
     moderationTimeoutMs: data.MODERATION_TIMEOUT_MS,
     llm,
+    llmRateLimit: Object.freeze({
+      rpmLimit: data.LLM_RPM_LIMIT,
+      dailyLimit: data.LLM_DAILY_LIMIT,
+    }),
     askRateLimit: Object.freeze({
       limit: data.ASK_RATE_LIMIT,
       windowSeconds: data.ASK_RATE_WINDOW_SEC,
+      dailyLimit: data.ASK_DAILY_LIMIT,
     }),
     commentaryEnabled: data.COMMENTARY_ENABLED,
     embedWorker: data.EMBED_WORKER,

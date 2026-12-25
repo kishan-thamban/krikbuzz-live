@@ -89,12 +89,37 @@ Baseline **active viewer** usage (30 days/mo, `COMMENTARY_ENABLED=false`, Neon @
 
 ## 5. Optional $0 AI Providers (Core Match Centre Needs None)
 
-Without LLM credentials, chat moderation safely fails closed (`503`) and Ask the Match returns `503`. Free-tier OpenAI-compatible options (verify current quotas before enabling):
-- **Groq** (`https://api.groq.com/openai/v1`): ~30 RPM / ~1,000 RPD on open models.
-- **Google AI Studio / Gemini** (OpenAI-compatible): Flash / Flash-Lite free tier (inputs may be used for model improvement; avoid PII).
-- **OpenRouter** (`https://openrouter.ai/api/v1`): `:free` models default to ~20 RPM / ~50 RPD without credits (keep `COMMENTARY_ENABLED=false` on tight daily caps).
+Without LLM credentials, chat moderation safely fails closed (`503`) and Ask the Match returns `503`.
 
-To enable: set `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, and `MODERATION_PROVIDER=llm` in Render dashboard secrets.
+### Recommended Free-Tier Target: Google Gemini 3.1 Flash Lite (Google AI Studio)
+- **Base URL:** `https://generativelanguage.googleapis.com/v1beta/openai` (`LlmClient` appends `/chat/completions`)
+- **Model ID:** `gemini-3.1-flash-lite`
+- **Confirmed free-tier quota:** **15 RPM**, **250,000 TPM**, **500 RPD** *(verify live quotas in Google AI Studio if Google updates them)*
+- **Billing safety ($0 guarantee):** Create the API key inside a Google AI Studio project with **no Cloud Billing account, paid tier, or payment method linked**. Without billing attached, exceeding quota hard-stops with HTTP `429` instead of ever generating charges.
+- **Secret handling:** Store `LLM_API_KEY` **only** as a Render dashboard secret — never commit it to Git, place it in `VITE_*`, or expose it to the frontend.
+- **Thinking budget (`LLM_REASONING_EFFORT`):** Optional env var (default **omitted** so non-Gemini providers are unaffected). For `gemini-3.1-flash-lite`, setting `LLM_REASONING_EFFORT=minimal` maps to Gemini's `thinking_level: minimal` via the OpenAI-compatible `reasoning_effort` parameter. Verify against your live key on first smoke test, because support for `"minimal"` varies by model family and proxy version. Internal reasoning/thought summaries are never exposed (`LlmClient` reads `choices[0].message.content` only).
+- **Keep `COMMENTARY_ENABLED=false`:** The live demo simulator emits 1 ball every `3s` (~**20 RPM / 1,200 balls/hour**), which exceeds both **15 RPM** and the entire **500 RPD** budget in ~25 minutes. Enable `MODERATION_PROVIDER=llm` and Ask the Match only; keep commentary disabled unless you have a dedicated higher-quota provider or explicit throttling.
+- **Shared RPM + daily LLM budgets:** All API-side LLM calls (Ask Match + chat moderation) share an atomic Redis Lua guard with conservative defaults **`LLM_RPM_LIMIT=12`** (below 15 RPM) and **`LLM_DAILY_LIMIT=450`** (leaving 50 RPD headroom below 500 RPD), plus **`ASK_DAILY_LIMIT=200`** (plus `ASK_RATE_LIMIT=10` / `60s` per IP) so Ask Match cannot exhaust chat moderation's daily headroom. Neither Ask Match nor moderation performs automatic LLM retries that multiply quota usage, and both fail closed if Redis is unavailable or quota is exhausted.
+- **Privacy note:** Free-tier Google AI Studio prompts may be used by Google to improve models; Krikbuzz Live never sends emails, passwords, tokens, or PII in LLM prompts.
+
+Alternative free-tier OpenAI-compatible options (verify current quotas before enabling):
+- **Groq** (`https://api.groq.com/openai/v1`)
+- **OpenRouter** (`https://openrouter.ai/api/v1`, `:free` models)
+
+Render environment variables to enable **Moderation + Ask Match only** (leave `COMMENTARY_ENABLED=false`):
+- `LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`
+- `LLM_API_KEY=<set only in Render secrets>`
+- `LLM_MODEL=gemini-3.1-flash-lite`
+- `LLM_REASONING_EFFORT=minimal` *(optional; omit if your model/provider rejects it)*
+- `LLM_TIMEOUT_MS=5000`
+- `MODERATION_PROVIDER=llm`
+- `MODERATION_TIMEOUT_MS=5000`
+- `ASK_RATE_LIMIT=10`
+- `ASK_RATE_WINDOW_SEC=60`
+- `ASK_DAILY_LIMIT=200`
+- `LLM_RPM_LIMIT=12`
+- `LLM_DAILY_LIMIT=450`
+- `COMMENTARY_ENABLED=false`
 
 ## 6. Zero-Cost & Post-Deploy Checklist
 

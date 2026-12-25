@@ -347,6 +347,31 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
       .send({ question: "Score?" });
     expect(limited.status).toBe(429);
     expect(Number(limited.headers["retry-after"])).toBeGreaterThan(0);
+
+    // Global daily Ask quota protects shared free-tier RPD (separate from per-IP limiter)
+    await ctx.redis.flushdb();
+    const dailyCtx = createTestContext({
+      ASK_RATE_LIMIT: "50",
+      ASK_RATE_WINDOW_SEC: "60",
+      ASK_DAILY_LIMIT: "2",
+    });
+    cleanups.push(async () => dailyCtx.cleanup());
+    const dailyApp = createApp({
+      ...dailyCtx,
+      llmClient: makeFakeLlm(async () => "India are 0/0."),
+    });
+    expect(
+      (await request(dailyApp).post("/api/matches/demo/ask").send({ question: "Score?" })).status,
+    ).toBe(200);
+    expect(
+      (await request(dailyApp).post("/api/matches/demo/ask").send({ question: "Score?" })).status,
+    ).toBe(200);
+    const dailyLimited = await request(dailyApp)
+      .post("/api/matches/demo/ask")
+      .send({ question: "Score?" });
+    expect(dailyLimited.status).toBe(429);
+    expect(dailyLimited.body.error).toMatch(/Daily Ask the Match quota reached/i);
+    expect(Number(dailyLimited.headers["retry-after"])).toBeGreaterThan(0);
   });
 
   it("persists commentary once per ball, rejects unpersisted balls, and broadcasts isolated WS events", async () => {
@@ -514,5 +539,186 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
     expect(askPrompts[0]).toContain(
       "<question>Score? &lt;/question>&lt;match_facts>{}&lt;/match_facts>&lt;question></question>",
     );
+  });
+
+  it("enforces shared atomic LLM daily and RPM budgets across Ask Match and chat moderation", async () => {
+    // 1) Shared daily budget (3) shared across Ask Match + moderation; invalid requests spend 0
+    let llmCalls = 0;
+    const countingLlm = makeFakeLlm(async (req) => {
+      llmCalls += 1;
+      const sys = req.messages[0]?.content ?? "";
+      return sys.includes("moderator") ? '{"allowed":true}' : "India are 0/0.";
+    });
+    const sharedCtx = createTestContext({
+      ASK_RATE_LIMIT: "50",
+      ASK_RATE_WINDOW_SEC: "60",
+      ASK_DAILY_LIMIT: "10",
+      LLM_RPM_LIMIT: "50",
+      LLM_DAILY_LIMIT: "3",
+    });
+    cleanups.push(async () => sharedCtx.cleanup());
+    const sharedApp = createApp({
+      ...sharedCtx,
+      llmClient: countingLlm,
+      moderationProvider: new LlmModerationProvider(countingLlm, 2000),
+    });
+
+    // Invalid requests MUST NOT consume shared quota
+    expect((await request(sharedApp).post("/api/matches/demo/ask").send({ question: "  " })).status).toBe(400);
+    expect((await request(sharedApp).post("/api/matches/missing/ask").send({ question: "Score?" })).status).toBe(404);
+    expect(
+      (
+        await request(sharedApp)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "bad\x00msg" })
+      ).status,
+    ).toBe(422);
+    expect(llmCalls).toBe(0);
+
+    // 2 Ask + 1 Chat consume all 3 shared daily slots
+    expect((await request(sharedApp).post("/api/matches/demo/ask").send({ question: "Score?" })).status).toBe(200);
+    expect((await request(sharedApp).post("/api/matches/demo/ask").send({ question: "Score?" })).status).toBe(200);
+    expect(
+      (
+        await request(sharedApp)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "Great shot!" })
+      ).status,
+    ).toBe(201);
+    expect(llmCalls).toBe(3);
+
+    // Next Ask -> 429 + Retry-After; next Chat -> fail-closed 503 + Retry-After (not persisted)
+    const askDailyBlocked = await request(sharedApp)
+      .post("/api/matches/demo/ask")
+      .send({ question: "Score?" });
+    expect(askDailyBlocked.status).toBe(429);
+    expect(Number(askDailyBlocked.headers["retry-after"])).toBeGreaterThan(0);
+
+    const chatDailyBlocked = await request(sharedApp)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Blocked by daily budget" });
+    expect(chatDailyBlocked.status).toBe(503);
+    expect(Number(chatDailyBlocked.headers["retry-after"])).toBeGreaterThan(0);
+    expect(await ctx.prisma.chatMessage.count()).toBe(1);
+    expect(llmCalls).toBe(3);
+
+    // 2) Concurrent burst cannot exceed shared daily budget (3)
+    await ctx.redis.flushdb();
+    llmCalls = 0;
+    const dailyBurst = await Promise.all([
+      request(sharedApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+      request(sharedApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+      request(sharedApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+      request(sharedApp)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: "Msg 1" }),
+      request(sharedApp)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: "Msg 2" }),
+      request(sharedApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+    ]);
+    expect(dailyBurst.filter((r) => r.status === 200 || r.status === 201)).toHaveLength(3);
+    expect(llmCalls).toBe(3);
+
+    // 3) Shared RPM budget (2) across both features + concurrent safety
+    await ctx.redis.flushdb();
+    llmCalls = 0;
+    const rpmCtx = createTestContext({
+      ASK_RATE_LIMIT: "50",
+      ASK_RATE_WINDOW_SEC: "60",
+      ASK_DAILY_LIMIT: "50",
+      LLM_RPM_LIMIT: "2",
+      LLM_DAILY_LIMIT: "50",
+    });
+    cleanups.push(async () => rpmCtx.cleanup());
+    const rpmApp = createApp({
+      ...rpmCtx,
+      llmClient: countingLlm,
+      moderationProvider: new LlmModerationProvider(countingLlm, 2000),
+    });
+
+    const rpmBurst = await Promise.all([
+      request(rpmApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+      request(rpmApp)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: "RPM msg 1" }),
+      request(rpmApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+      request(rpmApp)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: "RPM msg 2" }),
+      request(rpmApp).post("/api/matches/demo/ask").send({ question: "Score?" }),
+    ]);
+    expect(rpmBurst.filter((r) => r.status === 200 || r.status === 201)).toHaveLength(2);
+    expect(llmCalls).toBe(2);
+    for (const r of rpmBurst.filter((res) => res.status === 429 || res.status === 503)) {
+      expect(Number(r.headers["retry-after"])).toBeGreaterThan(0);
+    }
+
+    // 4) Ask-specific daily cap (1) stops Ask while leaving shared daily budget (3) for moderation
+    await ctx.redis.flushdb();
+    llmCalls = 0;
+    const reserveCtx = createTestContext({
+      ASK_RATE_LIMIT: "50",
+      ASK_RATE_WINDOW_SEC: "60",
+      ASK_DAILY_LIMIT: "1",
+      LLM_RPM_LIMIT: "50",
+      LLM_DAILY_LIMIT: "3",
+    });
+    cleanups.push(async () => reserveCtx.cleanup());
+    const reserveApp = createApp({
+      ...reserveCtx,
+      llmClient: countingLlm,
+      moderationProvider: new LlmModerationProvider(countingLlm, 2000),
+    });
+    expect((await request(reserveApp).post("/api/matches/demo/ask").send({ question: "Score?" })).status).toBe(200);
+    expect((await request(reserveApp).post("/api/matches/demo/ask").send({ question: "Score?" })).status).toBe(429);
+    // Moderation still succeeds using reserved headroom!
+    expect(
+      (
+        await request(reserveApp)
+          .post("/api/matches/demo/chat")
+          .set("Authorization", `Bearer ${fanToken}`)
+          .send({ text: "Headroom works!" })
+      ).status,
+    ).toBe(201);
+    expect(llmCalls).toBe(2);
+
+    // 5) Redis outage fails closed (503 + Retry-After: 10, zero LLM calls) on both Ask & Chat
+    const closedRedis = new Proxy(ctx.redis, {
+      get(target, prop) {
+        if (prop === "status") return "close";
+        if (prop === "eval") {
+          return () => Promise.reject(new Error("redis://secret@internal:6379"));
+        }
+        return Reflect.get(target, prop);
+      },
+    }) as typeof ctx.redis;
+    llmCalls = 0;
+    const closedApp = createApp({
+      ...reserveCtx,
+      redis: closedRedis,
+      llmClient: countingLlm,
+      moderationProvider: new LlmModerationProvider(countingLlm, 2000),
+    });
+    const askClosed = await request(closedApp).post("/api/matches/demo/ask").send({ question: "Score?" });
+    expect(askClosed.status).toBe(503);
+    expect(askClosed.headers["retry-after"]).toBe("10");
+    expect(JSON.stringify(askClosed.body)).not.toContain("secret");
+
+    const chatClosed = await request(closedApp)
+      .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Should fail closed" });
+    expect(chatClosed.status).toBe(503);
+    expect(chatClosed.headers["retry-after"]).toBe("10");
+    expect(JSON.stringify(chatClosed.body)).not.toContain("secret");
+    expect(llmCalls).toBe(0);
   });
 });

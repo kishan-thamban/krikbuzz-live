@@ -195,4 +195,62 @@ describe("createOpenAiCompatibleLlmClient", () => {
       expect(llmErr.message).not.toContain("sk-secret");
     }
   });
+
+  it("sends reasoning_effort only when configured and strips any internal reasoning fields", async () => {
+    const captureFetch = vi.fn<typeof fetch>().mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: "gemini-3.1-flash-lite",
+            choices: [
+              {
+                message: {
+                  content: "India are 17/1.",
+                  reasoning_content: "internal secret thought summary",
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+
+    // 1) Configured reasoningEffort -> included in request body; reasoning_content ignored
+    const geminiClient = createOpenAiCompatibleLlmClient({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: "gemini-secret-never-logged",
+      model: "gemini-3.1-flash-lite",
+      timeoutMs: 2000,
+      reasoningEffort: "minimal",
+      fetchImpl: captureFetch,
+    });
+    const r1 = await geminiClient.complete({
+      messages: [{ role: "user", content: "Score?" }],
+    });
+    expect(r1).toEqual({ text: "India are 17/1.", model: "gemini-3.1-flash-lite" });
+    expect("reasoning_content" in r1).toBe(false);
+    const [url1, init1] = captureFetch.mock.calls[0]!;
+    expect(url1).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    );
+    const body1 = JSON.parse(String(init1?.body));
+    expect(body1.reasoning_effort).toBe("minimal");
+    expect(JSON.stringify(r1)).not.toContain("internal secret thought summary");
+    expect(JSON.stringify(r1)).not.toContain("gemini-secret-never-logged");
+
+    // 2) Unset reasoningEffort -> key completely omitted (preserves other OpenAI-compat providers)
+    const defaultClient = createOpenAiCompatibleLlmClient({
+      baseUrl: "https://api.groq.com/openai/v1",
+      apiKey: "groq-secret-never-logged",
+      model: "llama-3.1-8b-instant",
+      timeoutMs: 2000,
+      fetchImpl: captureFetch,
+    });
+    await defaultClient.complete({
+      messages: [{ role: "user", content: "Score?" }],
+    });
+    const [, init2] = captureFetch.mock.calls[1]!;
+    const body2 = JSON.parse(String(init2?.body));
+    expect("reasoning_effort" in body2).toBe(false);
+  });
 });

@@ -76,4 +76,32 @@ describe("loadEnv validation", () => {
       loadEnv({ ...VALID_BASE, TRUST_PROXY: "invalid" }),
     ).toThrow(/TRUST_PROXY/);
   });
+
+  it("validates optional LLM_REASONING_EFFORT and shared/Ask LLM quota defaults", () => {
+    const base = loadEnv(VALID_BASE);
+    expect(base.llm).toBeNull();
+    expect(base.llmRateLimit).toEqual({ rpmLimit: 12, dailyLimit: 450 });
+    expect(base.askRateLimit.dailyLimit).toBe(200);
+
+    const gemini = loadEnv({
+      ...VALID_BASE,
+      LLM_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      LLM_API_KEY: "dummy-test-key",
+      LLM_MODEL: "gemini-3.1-flash-lite",
+      LLM_REASONING_EFFORT: "minimal",
+      LLM_RPM_LIMIT: "10",
+      LLM_DAILY_LIMIT: "400",
+      ASK_DAILY_LIMIT: "150",
+    });
+    expect(gemini.llm?.reasoningEffort).toBe("minimal");
+    expect(gemini.llmRateLimit).toEqual({ rpmLimit: 10, dailyLimit: 400 });
+    expect(gemini.askRateLimit.dailyLimit).toBe(150);
+
+    expect(() =>
+      loadEnv({
+        ...VALID_BASE,
+        LLM_REASONING_EFFORT: "invalid",
+      }),
+    ).toThrow(/LLM_REASONING_EFFORT/);
+  });
 });

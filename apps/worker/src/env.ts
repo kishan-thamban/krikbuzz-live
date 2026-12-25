@@ -42,6 +42,9 @@ const workerEnvSchema = z.object({
   LLM_API_KEY: z.string().trim().min(1).optional(),
   LLM_MODEL: z.string().trim().min(1).optional(),
   LLM_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(5000),
+  LLM_REASONING_EFFORT: z
+    .enum(["none", "minimal", "low", "medium", "high"])
+    .optional(),
 });
 
 export interface WorkerEnv {
@@ -75,6 +78,7 @@ export interface WorkerEnv {
     readonly apiKey: string;
     readonly model: string;
     readonly timeoutMs: number;
+    readonly reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high";
   } | null;
 }
 
@@ -123,6 +127,9 @@ export function loadWorkerEnv(
       apiKey: data.LLM_API_KEY,
       model: data.LLM_MODEL,
       timeoutMs: data.LLM_TIMEOUT_MS,
+      ...(data.LLM_REASONING_EFFORT !== undefined
+        ? { reasoningEffort: data.LLM_REASONING_EFFORT }
+        : {}),
     });
   }
 

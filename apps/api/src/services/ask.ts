@@ -4,6 +4,7 @@ import {
   type PrismaClient,
 } from "@krikbuzz/db";
 import type { LlmClient } from "@krikbuzz/shared";
+import type { LlmQuotaResult, LlmQuotaScope } from "../middleware/llmQuota.js";
 
 const ASK_SYSTEM_PROMPT = [
   "You are Krikbuzz Live's grounded cricket match assistant.",
@@ -18,14 +19,18 @@ const ASK_SYSTEM_PROMPT = [
 ].join("\n");
 
 export interface AskMatchResult {
-  outcome: "answered" | "match_not_found" | "unavailable";
+  outcome: "answered" | "match_not_found" | "unavailable" | "rate_limited";
   answer?: string;
+  limitScope?: LlmQuotaScope;
+  retryAfterSeconds?: number;
 }
 
 export interface AskMatchOptions {
   prisma: PrismaClient;
   llm: LlmClient | null;
   timeoutMs?: number;
+  /** Optional atomic quota guard checked strictly after match lookup & config check. */
+  consumeQuota?: () => Promise<LlmQuotaResult>;
 }
 
 function escapePromptTags(input: string): string {
@@ -41,11 +46,13 @@ export class AskMatchService {
   private readonly prisma: PrismaClient;
   private readonly llm: LlmClient | null;
   private readonly timeoutMs: number;
+  private readonly consumeQuota?: () => Promise<LlmQuotaResult>;
 
   constructor(options: AskMatchOptions) {
     this.prisma = options.prisma;
     this.llm = options.llm;
     this.timeoutMs = options.timeoutMs ?? 5000;
+    this.consumeQuota = options.consumeQuota;
   }
 
   public isConfigured(): boolean {
@@ -70,6 +77,19 @@ export class AskMatchService {
 
     if (!this.llm) {
       return { outcome: "unavailable" };
+    }
+
+    // Consume shared + Ask daily LLM quota ONLY when a valid request will actually call the provider.
+    // Let RateLimitUnavailableError propagate so Redis outages fail closed with HTTP 503.
+    if (this.consumeQuota) {
+      const quota = await this.consumeQuota();
+      if (!quota.allowed) {
+        return {
+          outcome: "rate_limited",
+          limitScope: quota.scope,
+          retryAfterSeconds: quota.retryAfterSeconds,
+        };
+      }
     }
 
     try {

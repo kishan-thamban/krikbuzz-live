@@ -1,4 +1,5 @@
 export type LlmRole = "system" | "user" | "assistant";
+export type LlmReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
 
 export interface LlmMessage {
   role: LlmRole;
@@ -11,6 +12,7 @@ export interface LlmCompleteRequest {
   temperature?: number;
   timeoutMs?: number;
   responseFormat?: "text" | "json_object";
+  reasoningEffort?: LlmReasoningEffort;
 }
 
 export interface LlmCompleteResult {
@@ -81,6 +83,8 @@ export interface OpenAiCompatibleLlmConfig {
   apiKey: string;
   model: string;
   timeoutMs: number;
+  /** Optional OpenAI-compatible reasoning_effort (omitted unless explicitly set). */
+  reasoningEffort?: LlmReasoningEffort;
   fetchImpl?: typeof fetch;
 }
 
@@ -132,6 +136,10 @@ export function createOpenAiCompatibleLlmClient(
         };
         if (request.responseFormat === "json_object") {
           body["response_format"] = { type: "json_object" };
+        }
+        const reasoningEffort = request.reasoningEffort ?? config.reasoningEffort;
+        if (reasoningEffort !== undefined) {
+          body["reasoning_effort"] = reasoningEffort;
         }
 
         const response = await fetchFn(endpoint, {

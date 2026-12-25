@@ -48,6 +48,18 @@ export function createAskRouter(deps: {
           return;
         }
 
+        if (result.outcome === "rate_limited") {
+          res.setHeader("Retry-After", String(result.retryAfterSeconds ?? 10));
+          const message =
+            result.limitScope === "ask_daily"
+              ? "Daily Ask the Match quota reached. Please try again tomorrow."
+              : result.limitScope === "daily"
+                ? "Daily AI quota reached. Please try again tomorrow."
+                : "AI rate limit reached. Please try again shortly.";
+          res.status(429).json({ error: message });
+          return;
+        }
+
         if (result.outcome === "unavailable" || !result.answer) {
           next(
             new AppError(

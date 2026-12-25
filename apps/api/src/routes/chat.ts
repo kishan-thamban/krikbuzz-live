@@ -13,12 +13,15 @@ import {
   type ChatRequest,
 } from "@krikbuzz/shared";
 import type { Redis } from "ioredis";
+import type { AppEnv } from "../lib/env.js";
 import { AppError } from "../lib/errors.js";
 import type { JwtHelpers } from "../lib/jwt.js";
 import { createAuthMiddleware } from "../middleware/auth.js";
+import { consumeSharedLlmQuota } from "../middleware/llmQuota.js";
 import { consumeRateLimit } from "../middleware/rateLimit.js";
 import { validateBody } from "../middleware/validate.js";
 import {
+  preCheckChatMessage,
   runModerationSafely,
   type ModerationProvider,
 } from "../services/moderation.js";
@@ -40,6 +43,7 @@ export function createChatRouter(deps: {
   jwt: JwtHelpers;
   moderationProvider: ModerationProvider;
   moderationTimeoutMs: number;
+  llmRateLimit?: Pick<AppEnv["llmRateLimit"], "rpmLimit" | "dailyLimit">;
 }): ExpressRouter {
   const router = Router();
   const { requireAuth, requireRole } = createAuthMiddleware({
@@ -115,6 +119,46 @@ export function createChatRouter(deps: {
             error: "Rate limit exceeded. Maximum 5 chat messages per 10 seconds.",
           });
           return;
+        }
+
+        // Deterministic pre-check and unconfigured check BEFORE consuming shared LLM quota.
+        const preCheck = preCheckChatMessage(body.text);
+        if (preCheck && preCheck.status === "blocked") {
+          next(
+            new AppError(
+              422,
+              "Message blocked by moderation policy",
+              "MODERATION_BLOCKED",
+              { reason: preCheck.reason },
+            ),
+          );
+          return;
+        }
+
+        if (deps.moderationProvider.name === "unconfigured") {
+          next(
+            new AppError(
+              503,
+              "Chat moderation is temporarily unavailable. Please try again later.",
+              "MODERATION_UNAVAILABLE",
+            ),
+          );
+          return;
+        }
+
+        // Shared atomic API-side LLM RPM + daily budget check (fails closed on Redis outage or exhaustion).
+        if (deps.llmRateLimit) {
+          const llmQuota = await consumeSharedLlmQuota(deps.redis, {
+            rpmLimit: deps.llmRateLimit.rpmLimit,
+            dailyLimit: deps.llmRateLimit.dailyLimit,
+          });
+          if (!llmQuota.allowed) {
+            res.setHeader("Retry-After", String(llmQuota.retryAfterSeconds));
+            res.status(503).json({
+              error: "Chat moderation is temporarily unavailable. Please try again later.",
+            });
+            return;
+          }
         }
 
         // Moderate BEFORE persisting or broadcasting. Fail closed on error/outage.

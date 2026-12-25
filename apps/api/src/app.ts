@@ -8,6 +8,7 @@ import type { AppEnv } from "./lib/env.js";
 import { AppError } from "./lib/errors.js";
 import { createJwtHelpers } from "./lib/jwt.js";
 import { createErrorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+import { consumeSharedLlmQuota } from "./middleware/llmQuota.js";
 import { createAdminRouter } from "./routes/admin.js";
 import { createAskRouter } from "./routes/ask.js";
 import { createAuthRouter } from "./routes/auth.js";
@@ -87,6 +88,12 @@ export function createApp(deps: AppDependencies): Express {
       prisma: deps.prisma,
       llm: llmClient,
       timeoutMs: deps.env.llm?.timeoutMs ?? 5000,
+      consumeQuota: () =>
+        consumeSharedLlmQuota(deps.redis, {
+          rpmLimit: deps.env.llmRateLimit.rpmLimit,
+          dailyLimit: deps.env.llmRateLimit.dailyLimit,
+          askDailyLimit: deps.env.askRateLimit.dailyLimit,
+        }),
     });
 
   // Lightweight, secret-free capability flags so clients can honestly show
@@ -125,6 +132,7 @@ export function createApp(deps: AppDependencies): Express {
       jwt,
       moderationProvider,
       moderationTimeoutMs: deps.env.moderationTimeoutMs,
+      llmRateLimit: deps.env.llmRateLimit,
     }),
   );
   app.use(createAskRouter({ askService, redis: deps.redis, env: deps.env }));
