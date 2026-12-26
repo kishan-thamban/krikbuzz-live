@@ -16,14 +16,14 @@ This guide documents the zero-cost deployment architecture across Vercel Hobby, 
 
 - **Frontend:** https://krikbuzz-live-snowy-seven.vercel.app/
 - **API / WebSocket:** https://krikbuzz-api-w4bw.onrender.com (`wss://krikbuzz-api-w4bw.onrender.com/ws`)
-- **Latest verified `GET /api/capabilities` (2026-12-26):**
+- **Latest verified `GET /api/capabilities` & `/api/push/config` (2026-12-26T08:46Z):**
   ```json
   { "chatModeration": false, "askMatch": true, "commentary": true, "wicketPush": false }
   ```
-  - **Every-ball AI commentary (`commentary: true`):** **Verified live in production** via Gemini Live 3-session pool (`worker.commentary` metrics active on `GET /api/health/details`).
-  - **Ask the Match (`askMatch: true`):** **Enabled in production** via Gemini 3.1 Flash Lite (`LLM_*` variables configured on Render).
-  - **Chat moderation (`chatModeration: false`):** **Pending manual activation.** `MODERATION_PROVIDER` still defaults to `unconfigured` in `render.yaml`; set `MODERATION_PROVIDER=llm` in Render dashboard to activate using the existing `LLM_*` credentials. Until then, `POST /api/matches/:id/chat` fails closed with HTTP `503`.
-  - **Wicket Web Push (`wicketPush: false`):** **Optional & disabled in production.**
+  - **Every-ball AI commentary (`commentary: true`):** **Verified live in production** via Gemini Live 3-session pool (`worker.commentary` active; `seq=9993..10000` live WS replay & commentary verified, `commentaryPerMin: 20` vs `20`, `backlogLagSeqs: 1`, `lateTranscriptionChunks: 0`, `failedOutboxCount: 0`).
+  - **Ask the Match (`askMatch: true`):** **Verified live in production** via Gemini 3.1 Flash Lite (`POST /api/matches/demo/ask` returned grounded `200` answer `"India is currently at 29/5 after 2.5 overs. Suryakumar Yadav is on strike."`).
+  - **Chat moderation (`chatModeration: false`):** **Pending manual Render dashboard update** (dashboard required sign-in during automation). Set `MODERATION_PROVIDER=llm` in Render to activate using the existing `LLM_*` credentials, then verify `chatModeration: true`, benign `201`, and abusive `422`. Until then, `POST /api/matches/:id/chat` fails closed with HTTP `503`.
+  - **Wicket Web Push (`wicketPush: false`):** **Pending manual Render dashboard update** (optional). `/api/push/config` returns `{"enabled":false,"publicKey":null}`. To enable, generate keys privately (`npx web-push generate-vapid-keys`), set `WEB_PUSH_ENABLED=true`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (`mailto:` or `https://`) in Render, redeploy, and verify `/api/push/config` reports `enabled: true`. Never expose `VAPID_PRIVATE_KEY`.
 
 ---
 

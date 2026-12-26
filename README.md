@@ -4,7 +4,7 @@
 
 - **Production Frontend:** https://krikbuzz-live-snowy-seven.vercel.app/
 - **Production API / WebSocket:** https://krikbuzz-api-w4bw.onrender.com (`wss://krikbuzz-api-w4bw.onrender.com/ws`)
-- **Repository:** `https://github.com/kishan-thamban/krikbuzz-live` (`main` @ `4360e53`)
+- **Repository:** `https://github.com/kishan-thamban/krikbuzz-live` (`main`, latest code commit `4360e53`, docs `48b1437`)
 
 ---
 
@@ -201,19 +201,19 @@ node scripts/loadtest-50-ws.mjs
 | Requirement | Area | Status | Notes |
 |---|---|---|---|
 | **M1** | Auth & roles (signup, login, Bearer JWT, Argon2id, FAN/ADMIN RBAC, `tokenVersion` logout) | **Implemented · Tested locally** | Verified via `auth.test.ts`; server-side enforcement |
-| **M2** | Live feed & data model (persistent monotonic `seq`, extras, dismissals, innings loop, SQL CHECKs) | **Implemented · Tested locally · Verified in production** | Live `demo` match active (`cycle: 42`, `seq: 9901+`) |
-| **M3** | Realtime WebSocket hub (`/ws?matchId&since`), replay, dedup, Redis Pub/Sub | **Implemented · Tested locally · Verified in production** | 50-client `< 1s` test **passed locally**; production 50-client **unverified** |
-| **M4** | Predictions (`0-5`, `6-10`, `11+`), lock at over start, `10/3/0` scoring, leaderboard | **Implemented · Tested locally · Verified in production** | Live leaderboard returns settled predictions |
-| **M5** | Fan chat (`POST /api/matches/:id/chat`, `5/10s` RL, persistence, WS broadcast, moderation) | **Implemented · Tested locally · Disabled in production** | Live `/api/capabilities` reports `chatModeration: false` (`503` fail-closed pending `MODERATION_PROVIDER=llm`) |
-| **M6(a)** | Every-ball AI commentary (async Gemini Live 3-session pool, ordered persistence) | **Implemented · Tested locally · Verified in production** | Live `commentary: true`, `avgEndToEndMs: 3076ms` steady-state, `0–1` lag |
-| **M6(b)** | Ask the Match (`POST /api/matches/:id/ask`, grounded facts, refusal, quotas) | **Implemented · Tested locally · Verified in production** | Live `/api/capabilities` reports `askMatch: true` |
-| **M6(c)** | AI chat moderation (strict JSON, `422` block, fail-closed `503`) | **Implemented · Tested locally · Disabled in production** | Pending `MODERATION_PROVIDER=llm` on Render |
-| **M7** | Product quality (responsive UI, states, keyboard nav, ARIA) | **Implemented · Tested locally · Partial (AT unverified)** | Physical screen-reader testing (NVDA/VoiceOver) unverified |
+| **M2** | Live feed & data model (persistent monotonic `seq`, extras, dismissals, innings loop, SQL CHECKs) | **Implemented · Tested locally · Verified in production** | Live `demo` match crossed `seq=10000` (`cycle: 45`, `3000ms` start-to-start) |
+| **M3** | Realtime WebSocket hub (`/ws?matchId&since`), replay, dedup, Redis Pub/Sub | **Implemented · Tested locally · Verified in production** | Live WS probe `9993..10000` (`0` dup/OOO); 50-client `< 1s` test **passed locally**, prod unrun |
+| **M4** | Predictions (`0-5`, `6-10`, `11+`), lock at over start, `10/3/0` scoring, leaderboard | **Implemented · Tested locally · Verified in production** | Live leaderboard returns 2 ranked users |
+| **M5** | Fan chat (`POST /api/matches/:id/chat`, `5/10s` RL, persistence, WS broadcast, moderation) | **Implemented · Tested locally · Disabled in production** | Live `/api/capabilities` reports `chatModeration: false` (`503` fail-closed pending `MODERATION_PROVIDER=llm` in Render dashboard) |
+| **M6(a)** | Every-ball AI commentary (async Gemini Live 3-session pool, ordered persistence) | **Implemented · Tested locally · Verified in production** | Live `commentary: true`, `commentaryPerMin: 20` vs `20`, `backlogLagSeqs: 1`, `lateTranscriptionChunks: 0` |
+| **M6(b)** | Ask the Match (`POST /api/matches/:id/ask`, grounded facts, refusal, quotas) | **Implemented · Tested locally · Verified in production** | Live `askMatch: true`; `POST /api/matches/demo/ask` returned grounded `200` answer |
+| **M6(c)** | AI chat moderation (strict JSON, `422` block, fail-closed `503`) | **Implemented · Tested locally · Disabled in production** | Pending `MODERATION_PROVIDER=llm` on Render (dashboard login required) |
+| **M7** | Product quality (responsive UI, states, keyboard nav, ARIA) | **Implemented · Verified live (browser) · Partial (AT unverified)** | `1440×900`, `390×844`, `360×800`, 0 console errors, `ArrowLeft`/`ArrowRight` tabs verified; real screen-reader AT unverified |
 | **G1** | Redis Pub/Sub & two-instance scaling | **Implemented · Tested locally · Single-instance in production** | Tested in `wsMultiInstance.test.ts`; prod runs 1 Render Free instance |
-| **G2** | AI innings summary with three highlights | **Partial** | Deterministic grounded 3-highlight strip (Top Scorer, Best Bowler, Boundaries); **not** LLM-generated or persisted |
-| **B1** | Web Push wicket notifications (VAPID, recoverable leases) | **Implemented · Tested locally · Disabled in production** | Live `/api/capabilities` reports `wicketPush: false` |
-| **B2** | Offline PWA scorecard (`manifest.webmanifest`, `sw.js`, `scorecardCache.ts`) | **Implemented · Tested locally · Partial (device unverified)** | Live manifest `200 OK`, SW bypass tested; physical offline install test pending |
-| **B3** | Voice Ask the Match (Web Speech + `speechSynthesis`) | **Implemented · Unverified on physical devices** | Graceful text-only fallbacks included; real mic/TTS device check pending |
+| **G2** | AI innings summary with three highlights | **Partial (deterministic retained)** | Grounded 3-highlight strip (Top Scorer, Best Bowler, Boundaries); auto-LLM summary for `oversLimit: 20` (`~6 min/innings` ≈ up to `240 RPD`) would risk exhausting the `450 RPD` shared free-tier ceiling |
+| **B1** | Web Push wicket notifications (VAPID, recoverable leases) | **Implemented · Tested locally · Disabled in production** | Live `/api/capabilities` & `/api/push/config` report `false` (requires VAPID keys + `WEB_PUSH_ENABLED=true` in Render) |
+| **B2** | Offline PWA scorecard (`manifest.webmanifest`, `sw.js`, `scorecardCache.ts`) | **Implemented · Tested locally · Partial (runtime SW unverified)** | Manifest + 3 icons + `/sw.js` (`200 OK`) & offline snapshot banner observed; runtime CacheStorage / `serviceWorker` API check & physical install unverified |
+| **B3** | Voice Ask the Match (Web Speech + `speechSynthesis`) | **Implemented · Fallback verified · Hardware unverified** | Live UI toggle & fallback error message verified; real microphone capture & TTS playback unverified |
 
 ---
 

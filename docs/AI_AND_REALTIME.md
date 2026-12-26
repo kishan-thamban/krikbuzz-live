@@ -22,14 +22,15 @@
 
 ### Atomic Persistence & Live Production Telemetry (`7ed4df5` / `4360e53`)
 - Persisted via single-round-trip atomic PostgreSQL CTE (`saveBallCommentary` / `saveBallCommentaries`) emitting `COMMENTARY_UPDATED` (`OutboxEvent.seq = NULL`, `payload.seq = <ball seq>`).
-- **Measured live production steady-state (2026-12-26T06:53Z):** `avgGenerationMs: 2039 ms`, `avgPersistMs: 320 ms`, `avgEndToEndMs: 3076 ms`, `backlogLagSeqs: 1`, `queueDepth: 0`, `status: "healthy"`, `lateTranscriptionChunks: 0`, `totalRateLimitHits: 0`.
+- **Measured live production verification (2026-12-26T08:46Z, post-deploy):** `lastBallSeq: 9996`, `lastTickStartIntervalMs: 3000`, `lastCommittedIntervalMs: 3231`, `failedOutboxCount: 0`, `commentaryPerMin: 20` vs `simulatorPerMin: 20`, `backlogLagSeqs: 1`, `backlogTrend: "stable"`, `avgQueueWaitMs: 142 ms`, `avgGenerationMs: 2829 ms`, `avgPersistMs: 492 ms`, `avgEndToEndMs: 4962 ms`, `totalSaved: 82`, `totalRetries: 2`, `totalRateLimitHits: 0`, `lateTranscriptionChunks: 0`. Live WS probe replayed/streamed `seq=9993..10000` with `0` duplicates, `0` out-of-order frames, and live `commentary` events for `9997, 9998, 9999`.
+- **Earlier steady-state snapshot (2026-12-26T06:53Z):** `avgGenerationMs: 2039 ms`, `avgPersistMs: 320 ms`, `avgEndToEndMs: 3076 ms`, `backlogLagSeqs: 1`, `queueDepth: 0`, `status: "healthy"`, `lateTranscriptionChunks: 0`.
 - **Measured live backlog drain (2026-12-26T07:34Z, post-restart):** `commentaryPerMin: 39` vs `simulatorPerMin: 20` (`backlogTrend: "draining"`, `busySessions: 3`, `totalRateLimitHits: 0`).
 
 ---
 
 ## 2. Ask the Match (Gemini 3.1 Flash Lite)
 
-- **Status:** **Implemented, tested locally, and enabled in production** (`askMatch: true`).
+- **Status:** **Implemented, tested locally, and verified live in production** (`askMatch: true`; live `POST /api/matches/demo/ask` returned `200 {"answer":"India is currently at 29/5 after 2.5 overs. Suryakumar Yadav is on strike."}`).
 - **Route:** Exact `POST /api/matches/:id/ask` (`{ question }` → `{ answer }`).
 - **Grounding:** `buildAskMatchContext()` (`packages/db/src/matchContext.ts`) computes innings totals, CRR, top scorer, highest wicket-taker, batting/bowling figures (extras-aware; excludes run-outs/retired-out/obstructing-the-field from bowler wickets), the last **10** deliveries, and an explicit `unavailableData` list (weather, venue, toss, career stats, future outcomes) straight from PostgreSQL.
 - **Safety:** User questions are tag-escaped (`<question>`) and treated strictly as untrusted input. Unsupported questions are refused without inventing facts.
@@ -57,9 +58,11 @@ All API-side OpenAI-compatible LLM calls (Ask Match + chat moderation) share an 
 
 ---
 
-## 5. Innings Summary (G2) — Honest Status: `PARTIAL`
+## 5. Innings Summary (G2) — Honest Status: `PARTIAL` (Deterministic Retained)
 
-`MatchFigures.tsx` displays a **deterministic, non-LLM 3-highlight summary strip** (Top Scorer, Best Bowler, Boundaries) computed directly from authoritative ball data. It is **not** LLM-generated or persisted as an innings-end summary; automatically calling an LLM for every looping demo innings (~240 innings/day when continuously watched) would risk exhausting the 500 RPD free-tier budget shared with Ask Match and moderation.
+`MatchFigures.tsx` displays a **deterministic, non-LLM 3-highlight summary strip** (Top Scorer, Best Bowler, Boundaries) computed directly from authoritative ball data. It is **not** LLM-generated or persisted as an innings-end summary.
+
+**Quantitative free-tier assessment:** The `demo` match uses `oversLimit: 20` (`apps/api/src/scripts/seed.ts`) — **120 legal balls per innings** (more with wides/no-balls). At 1 ball every `3s`, one innings lasts **~6 minutes**, yielding up to **10 innings/hour (~240 innings/day)** under continuous viewers. Auto-calling Gemini 3.1 Flash Lite on every completed innings would consume nearly all of the **250 RPD headroom** left for chat moderation inside the shared `450 RPD` ceiling (below Google AI Studio's `500 RPD` free-tier limit, alongside `ASK_DAILY_LIMIT=200`). Retaining the deterministic strip keeps `$0/month` reliability intact with zero quota risk.
 
 ---
 
