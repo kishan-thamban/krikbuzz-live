@@ -883,4 +883,72 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
       expect(JSON.stringify(r.body)).not.toContain("Bad gateway");
     }
   });
+
+  it("activates Gemini LLM moderation from MODERATION_PROVIDER=llm, reports chatModeration=true, and never broadcasts 422 blocked messages", async () => {
+    const redisSub = createRedisClient(ctx.env.redisUrl);
+    const modEnv = createTestContext({
+      MODERATION_PROVIDER: "llm",
+      LLM_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      LLM_API_KEY: "test-only-placeholder-key",
+      LLM_MODEL: "gemini-3.1-flash-lite",
+    });
+    const fakeLlm = makeFakeLlm(async (req) => {
+      const userText = req.messages.find((m) => m.role === "user")?.content ?? "";
+      if (userText.includes("abusive-test-term")) {
+        return JSON.stringify({ allowed: false, reason: "Abusive language" });
+      }
+      return JSON.stringify({ allowed: true });
+    });
+
+    const server: HttpServer = http.createServer(
+      createApp({
+        ...modEnv,
+        llmClient: fakeLlm,
+      }),
+    );
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const port = (server.address() as { port: number }).port;
+    const hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub,
+      heartbeatIntervalMs: 0,
+    });
+    cleanups.push(async () => {
+      await hub.close();
+      await new Promise<void>((res) => server.close(() => res()));
+      await redisSub.quit();
+      await modEnv.cleanup();
+    });
+
+    // Capabilities reflect active LLM moderation immediately.
+    const caps = await request(server).get("/api/capabilities");
+    expect(caps.status).toBe(200);
+    expect(caps.body.chatModeration).toBe(true);
+
+    const wsClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Abusive message -> 422, zero DB rows, zero outbox events, zero WS broadcasts.
+    const blocked = await request(server)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "This contains abusive-test-term" });
+    expect(blocked.status).toBe(422);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await ctx.prisma.chatMessage.count()).toBe(0);
+    expect(await ctx.prisma.outboxEvent.count()).toBe(0);
+    expect(wsClient.messages).toHaveLength(0);
+
+    // Benign message -> 201, persisted, and broadcast over WS.
+    const allowed = await request(server)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Brilliant cover drive!" });
+    expect(allowed.status).toBe(201);
+    const msgs = await wsClient.waitForCount(1);
+    expect(msgs[0]).toMatchObject({ type: "chat", matchId: "demo" });
+    expect(await ctx.prisma.chatMessage.count()).toBe(1);
+    wsClient.ws.close();
+  });
 });

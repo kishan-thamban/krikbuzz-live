@@ -102,4 +102,64 @@ describe("service worker push and notificationclick handlers (apps/web/public/sw
     await waited;
     expect(focus).toHaveBeenCalledTimes(1);
   });
+
+  it("never caches /api/* or /ws requests and falls back to cached shell on offline navigation", async () => {
+    const swPath = path.resolve(process.cwd(), "../web/public/sw.js");
+    const swCode = fs.readFileSync(swPath, "utf8");
+    const listeners = new Map<string, (event: unknown) => void>();
+    const cacheMatch = vi.fn().mockResolvedValue({ ok: true, id: "cached-shell" });
+    const cachePut = vi.fn().mockResolvedValue(undefined);
+    const cacheOpen = vi.fn().mockResolvedValue({ put: cachePut });
+    const fetchMock = vi.fn().mockRejectedValue(new Error("Offline"));
+
+    const sandbox = {
+      URL,
+      caches: {
+        open: cacheOpen,
+        keys: vi.fn().mockResolvedValue([]),
+        delete: vi.fn(),
+        match: cacheMatch,
+      },
+      fetch: fetchMock,
+      self: {
+        location: { origin: "https://krikbuzz.example" },
+        registration: { showNotification: vi.fn() },
+        clients: { matchAll: vi.fn(), openWindow: vi.fn(), claim: vi.fn() },
+        skipWaiting: vi.fn(),
+        addEventListener: (type: string, cb: (event: unknown) => void) => {
+          listeners.set(type, cb);
+        },
+      },
+    };
+    vm.runInNewContext(swCode, sandbox);
+
+    const fetchHandler = listeners.get("fetch")!;
+    // API and WS requests MUST bypass the service worker completely (respondWith never called).
+    for (const url of [
+      "https://krikbuzz.example/api/matches/demo",
+      "https://krikbuzz.example/api/health",
+      "https://krikbuzz.example/ws?matchId=demo&since=0",
+      "https://other-origin.example/api/matches",
+    ]) {
+      const respondWith = vi.fn();
+      fetchHandler({
+        request: { method: "GET", url, mode: "cors" },
+        respondWith,
+      });
+      expect(respondWith).not.toHaveBeenCalled();
+    }
+
+    // Offline navigation falls back to cached "/" shell.
+    let navResponse: Promise<unknown> | undefined;
+    const respondWithNav = vi.fn((p: Promise<unknown>) => {
+      navResponse = p;
+    });
+    fetchHandler({
+      request: { method: "GET", url: "https://krikbuzz.example/matches/demo", mode: "navigate" },
+      respondWith: respondWithNav,
+    });
+    expect(respondWithNav).toHaveBeenCalledTimes(1);
+    expect(await navResponse).toEqual({ ok: true, id: "cached-shell" });
+    expect(cacheMatch).toHaveBeenCalledWith("/");
+  });
 });
