@@ -4,6 +4,7 @@ import {
   appendNextBall,
   buildCommentaryMatchContext,
   createPrismaClient,
+  extendCommentaryMatchContext,
   getCommentaryBacklogSnapshot,
   MatchStatus,
   OutboxStatus,
@@ -747,18 +748,48 @@ describe("GeminiLiveSessionPool", () => {
         generationComplete: true,
       },
     });
-    // Must not resolve until turnComplete!
+    // Early resolve on generationComplete: resolves immediately while keeping slot
+    // in draining state until turnComplete so no interleaved turn is ever sent.
     let settled = false;
     void p.finally(() => {
       settled = true;
     });
     await flush();
-    expect(settled).toBe(false);
+    expect(settled).toBe(true);
+    expect(pool.metrics.drainingSessions).toBe(1);
+    expect(pool.metrics.readySessions).toBe(0);
 
-    sockets[0]!.emitMessage({
-      usageMetadata: { promptTokenCount: 576, responseTokenCount: 140, totalTokenCount: 716 },
-      serverContent: { turnComplete: true },
+    // Queue a second turn while slot 1 is still draining -> must wait until turnComplete.
+    const p2 = pool.generate(
+      { matchId: "demo", seq: 8, ballId: "b-2", cycle: 1 },
+      buildGeminiLiveDeliveryContext(makeBall({ id: "b-2", seq: 8 })),
+    );
+    await flush();
+    expect(sockets[0]!.clientTurns).toHaveLength(1);
+    expect(sockets).toHaveLength(2); // Second slot picks up seq=8 without waiting!
+    sockets[1]!.emitMessage({ setupComplete: {} });
+    await flush();
+    sockets[1]!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Calm defense on the second ball." },
+        generationComplete: true,
+      },
     });
+    expect((await p2).correlation.seq).toBe(8);
+
+    // Late transcription chunk while draining is counted transparently.
+    sockets[0]!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "late" },
+        turnComplete: true,
+      },
+    });
+    expect(pool.metrics.lateTranscriptionChunks).toBe(1);
+    expect(pool.metrics.drainingSessions).toBe(1); // socket 1 still draining
+    expect(pool.metrics.readySessions).toBe(1); // socket 0 returned to idle cleanly
+
+    sockets[1]!.emitMessage({ serverContent: { turnComplete: true } });
+    expect(pool.metrics.drainingSessions).toBe(0);
 
     const result = await p;
     expect(result.correlation).toEqual({ matchId: "demo", seq: 7, ballId: "b-1", cycle: 1 });
@@ -766,6 +797,45 @@ describe("GeminiLiveSessionPool", () => {
     expect(result.audioChunksDiscarded).toBe(2);
     expect(result.generationCompleteMs).not.toBeNull();
     expect(pool.metrics.totalAudioChunksDiscarded).toBe(2);
+    await pool.close();
+  });
+
+  it("can opt out of early resolve and wait strictly for turnComplete", async () => {
+    const sockets: MockLiveSocket[] = [];
+    const pool = new GeminiLiveSessionPool({
+      apiKey: "test-secret-key",
+      poolSize: 1,
+      earlyResolveOnGenerationComplete: false,
+      createSocket: (url) => {
+        const s = new MockLiveSocket(url);
+        sockets.push(s);
+        queueMicrotask(() => {
+          s.emitOpen();
+          queueMicrotask(() => s.emitMessage({ setupComplete: {} }));
+        });
+        return s;
+      },
+    });
+
+    const p = pool.generate(
+      { matchId: "demo", seq: 1, ballId: "b-1", cycle: 1 },
+      buildGeminiLiveDeliveryContext(makeBall({ seq: 1 })),
+    );
+    await flush();
+    sockets[0]!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Tight dot ball from Starc." },
+        generationComplete: true,
+      },
+    });
+    let settled = false;
+    void p.finally(() => {
+      settled = true;
+    });
+    await flush();
+    expect(settled).toBe(false);
+    sockets[0]!.emitMessage({ serverContent: { turnComplete: true } });
+    expect((await p).text).toBe("Tight dot ball from Starc.");
     await pool.close();
   });
 
@@ -1890,6 +1960,44 @@ describe("CommentaryWorker + GeminiLiveSessionPool DB integration", () => {
       newestSimulatorSeq: b3.ball.seq,
       newestCommentarySeq: b3.ball.seq,
     });
+
+    // Verify atomic CTE outbox payload `commentaryAt` is a valid ISO-8601 UTC datetime matching the DB row.
+    const savedRow = await prisma.ball.findUnique({ where: { id: b1.ball.id } });
+    const outboxRow = outbox[0]!.payload as { commentaryAt: string };
+    expect(Number.isNaN(Date.parse(outboxRow.commentaryAt))).toBe(false);
+    expect(outboxRow.commentaryAt.endsWith("Z")).toBe(true);
+    expect(savedRow?.commentaryAt?.toISOString()).toBe(outboxRow.commentaryAt);
+  });
+
+  it("extends cached commentary context identically to a full DB rebuild and rejects gaps", async () => {
+    await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 4, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: false, dismissalType: null, dismissedBatter: null },
+    });
+    const baseCtx = await buildCommentaryMatchContext(prisma, "demo");
+    expect(baseCtx).not.toBeNull();
+
+    const wide = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 0, wideRuns: 1, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: false, dismissalType: null, dismissedBatter: null },
+    });
+    const runOut = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 0, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: true, dismissalType: "RUN_OUT", dismissedBatter: wide.scoreboard.striker },
+    });
+
+    // Non-contiguous ball MUST be rejected cleanly.
+    expect(extendCommentaryMatchContext(baseCtx!, runOut.ball)).toBe(false);
+
+    // Contiguous extension matches authoritative DB context exactly.
+    expect(extendCommentaryMatchContext(baseCtx!, wide.ball)).toBe(true);
+    expect(extendCommentaryMatchContext(baseCtx!, runOut.ball)).toBe(true);
+    const dbCtx = await buildCommentaryMatchContext(prisma, "demo");
+    expect(baseCtx!.ballFacts.get(wide.ball.id)).toEqual(dbCtx!.ballFacts.get(wide.ball.id));
+    expect(baseCtx!.ballFacts.get(runOut.ball.id)).toEqual(dbCtx!.ballFacts.get(runOut.ball.id));
   });
 
   it("keeps all 3 Live sessions continuously fed without stop-and-wait barrier and tracks structured metrics", async () => {

@@ -269,7 +269,7 @@ export function startWorkerRuntime(
         `[sim:${ball.matchId}] seq=${ball.seq} cycle=${ball.cycle} inn=${ball.innings} ${ball.over}.${ball.ball}${ball.legalBall ? "" : "*"} runs=${ball.totalRuns}${ball.wicket ? " W" : ""} -> ${score.runs}/${score.wickets} (${score.overs}) [startDt=${simMetrics.lastTickStartIntervalMs ?? "n/a"}ms commitDt=${simMetrics.lastCommittedIntervalMs ?? "n/a"}ms prevTick=${simMetrics.lastTickDurationMs ?? "n/a"}ms]`,
       );
       relay.nudge();
-      commentaryWorker?.recordSimulatorBall(ball.seq);
+      commentaryWorker?.recordSimulatorBall(ball);
       commentaryWorker?.nudge();
       if (ball.wicket) {
         pushWorker?.nudge();

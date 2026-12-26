@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   dbToMatchStatus,
   deriveMatchState,
@@ -7,11 +8,7 @@ import {
   type BallEvent,
   type CommentaryStreamEvent,
 } from "@krikbuzz/shared";
-import {
-  OutboxStatus,
-  type Prisma,
-  type PrismaClient,
-} from "./generated/prisma/client.js";
+import { type PrismaClient } from "./generated/prisma/client.js";
 import { toBallEvent } from "./balls.js";
 
 const NON_BOWLER_DISMISSALS = new Set([
@@ -71,9 +68,112 @@ export interface CommentaryMatchSummary {
   recentOutcomes: CommentaryRecentOutcome[];
 }
 
+export interface CommentaryRunningState {
+  lastSeq: number;
+  inningsScore: Map<1 | 2, { runs: number; wickets: number; legalBalls: number }>;
+  batterRunsMap: Map<string, number>;
+  bowlerMap: Map<string, { legalBalls: number; runsConceded: number; wickets: number }>;
+  recentOutcomes: CommentaryRecentOutcome[];
+}
+
 export interface CommentaryMatchContext {
   summary: CommentaryMatchSummary;
   ballFacts: Map<string, CommentaryBallFacts>;
+  runningState?: CommentaryRunningState;
+}
+
+/**
+ * Advances an authoritative `CommentaryMatchContext` by exactly ONE contiguous
+ * delivery (`ball.seq === runningState.lastSeq + 1` in the same cycle) without
+ * issuing any database query. Returns `false` if the ball is not contiguous or
+ * cannot be applied safely so the caller falls back to a full DB reload.
+ */
+export function extendCommentaryMatchContext(
+  ctx: CommentaryMatchContext,
+  ball: BallEvent,
+): boolean {
+  const rs = ctx.runningState;
+  if (!rs) return false;
+  if (ball.matchId !== ctx.summary.matchId || ball.cycle !== ctx.summary.cycle) {
+    return false;
+  }
+  if (ctx.ballFacts.has(ball.id)) {
+    return true;
+  }
+  if (ball.seq !== rs.lastSeq + 1) {
+    return false;
+  }
+
+  const score = rs.inningsScore.get(ball.innings);
+  if (!score) return false;
+  score.runs += ball.totalRuns;
+  if (ball.wicket) score.wickets += 1;
+  if (ball.legalBall) score.legalBalls += 1;
+
+  const batKey = `${ball.innings}:${ball.battingTeam}:${ball.batter}`;
+  const nextBatterRuns = (rs.batterRunsMap.get(batKey) ?? 0) + ball.runs;
+  rs.batterRunsMap.set(batKey, nextBatterRuns);
+
+  const bowlKey = `${ball.innings}:${ball.bowlingTeam}:${ball.bowler}`;
+  const bowl = rs.bowlerMap.get(bowlKey) ?? {
+    legalBalls: 0,
+    runsConceded: 0,
+    wickets: 0,
+  };
+  if (ball.legalBall) bowl.legalBalls += 1;
+  bowl.runsConceded += ball.runs + ball.wideRuns + ball.noBallRuns;
+  if (ball.wicket && (!ball.dismissalType || !NON_BOWLER_DISMISSALS.has(ball.dismissalType))) {
+    bowl.wickets += 1;
+  }
+  rs.bowlerMap.set(bowlKey, bowl);
+
+  const scoreAfterDelivery: CommentaryScoreAfterDelivery = {
+    runs: score.runs,
+    wickets: score.wickets,
+    overs: formatOvers(score.legalBalls),
+  };
+  const bowlerFigures: CommentaryBowlerFigures = {
+    overs: formatOvers(bowl.legalBalls),
+    runsConceded: bowl.runsConceded,
+    wickets: bowl.wickets,
+  };
+
+  ctx.ballFacts.set(ball.id, {
+    scoreAfterDelivery,
+    wicketsAfterDelivery: score.wickets,
+    batterTotalRuns: nextBatterRuns,
+    bowlerFigures,
+  });
+
+  rs.recentOutcomes.push({
+    seq: ball.seq,
+    overNumber: ball.over,
+    ballNumber: ball.ball,
+    batter: ball.batter,
+    bowler: ball.bowler,
+    deliveryOutcome: classifyDeliveryOutcome(ball),
+    runsOnThisBall: ball.runs,
+    totalRunsOnThisBall: ball.totalRuns,
+    wicket: ball.wicket,
+    scoreAfterDelivery,
+  });
+  if (rs.recentOutcomes.length > 3) {
+    rs.recentOutcomes.shift();
+  }
+
+  rs.lastSeq = ball.seq;
+  ctx.summary.innings = ball.innings;
+  ctx.summary.battingTeam = ball.battingTeam;
+  ctx.summary.bowlingTeam = ball.bowlingTeam;
+  ctx.summary.score = scoreAfterDelivery;
+  ctx.summary.overNumber = ball.over;
+  ctx.summary.ballNumber = ball.ball;
+  ctx.summary.striker = ball.batter;
+  ctx.summary.bowler = ball.bowler;
+  ctx.summary.strikerTotalRuns = nextBatterRuns;
+  ctx.summary.bowlerFigures = bowlerFigures;
+  ctx.summary.recentOutcomes = [...rs.recentOutcomes];
+  return true;
 }
 
 function classifyDeliveryOutcome(ball: BallEvent): string {
@@ -221,6 +321,13 @@ export async function buildCommentaryMatchContext(
       recentOutcomes: allOutcomes.slice(-3),
     },
     ballFacts,
+    runningState: {
+      lastSeq: lastBall ? lastBall.seq : 0,
+      inningsScore,
+      batterRunsMap,
+      bowlerMap,
+      recentOutcomes: allOutcomes.slice(-3),
+    },
   };
 }
 
@@ -293,59 +400,79 @@ export async function saveBallCommentary(
     throw new Error("Commentary text must be non-empty");
   }
 
-  return prisma.$transaction(async (tx) => {
-    const updatedRows = await tx.$queryRaw<
-      Array<{
-        id: string;
-        matchId: string;
-        seq: number;
-        commentary: string;
-        commentaryAt: Date;
-      }>
-    >`
+  const outboxId = randomUUID();
+  const rows = await prisma.$queryRaw<
+    Array<{
+      id: string;
+      matchId: string;
+      seq: number;
+      commentary: string;
+      commentaryAt: Date;
+      outboxEventId: string;
+    }>
+  >`
+    WITH updated AS (
       UPDATE "Ball"
-      SET "commentary" = ${cleaned}, "commentaryAt" = NOW()
+      SET "commentary" = ${cleaned}, "commentaryAt" = timezone('UTC', NOW())
       WHERE "id" = ${input.ballId} AND "commentary" IS NULL
       RETURNING "id", "matchId", "seq", "commentary", "commentaryAt"
-    `;
+    ),
+    inserted AS (
+      INSERT INTO "OutboxEvent" (
+        "id", "matchId", "eventType", "aggregateId", "seq",
+        "payload", "status", "attempts", "availableAt", "createdAt"
+      )
+      SELECT
+        ${outboxId},
+        u."matchId",
+        ${OUTBOX_EVENT_TYPES.COMMENTARY_UPDATED},
+        u."id",
+        NULL,
+        jsonb_build_object(
+          'type', 'commentary',
+          'eventId', 'commentary:' || u."matchId" || ':' || u."seq",
+          'matchId', u."matchId",
+          'seq', u."seq",
+          'commentary', u."commentary",
+          'commentaryAt', to_char(u."commentaryAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        ),
+        'PENDING'::"OutboxStatus",
+        0,
+        timezone('UTC', NOW()),
+        timezone('UTC', NOW())
+      FROM updated u
+      RETURNING "id"
+    )
+    SELECT
+      u."id", u."matchId", u."seq", u."commentary", u."commentaryAt",
+      i."id" AS "outboxEventId"
+    FROM updated u
+    INNER JOIN inserted i ON true
+  `;
 
-    const row = updatedRows[0];
-    if (!row) {
-      return null;
-    }
+  const row = rows[0];
+  if (!row) {
+    return null;
+  }
 
-    const commentaryAtIso = row.commentaryAt.toISOString();
-    const streamEvent: CommentaryStreamEvent = {
-      type: "commentary",
-      eventId: getCommentaryEventKey(row.matchId, row.seq),
-      matchId: row.matchId,
-      seq: row.seq,
-      commentary: row.commentary,
-      commentaryAt: commentaryAtIso,
-    };
+  const commentaryAtIso = row.commentaryAt.toISOString();
+  const streamEvent: CommentaryStreamEvent = {
+    type: "commentary",
+    eventId: getCommentaryEventKey(row.matchId, row.seq),
+    matchId: row.matchId,
+    seq: row.seq,
+    commentary: row.commentary,
+    commentaryAt: commentaryAtIso,
+  };
 
-    const outbox = await tx.outboxEvent.create({
-      data: {
-        matchId: row.matchId,
-        eventType: OUTBOX_EVENT_TYPES.COMMENTARY_UPDATED,
-        aggregateId: row.id,
-        seq: null,
-        payload: streamEvent as unknown as Prisma.InputJsonValue,
-        status: OutboxStatus.PENDING,
-        attempts: 0,
-      },
-      select: { id: true },
-    });
-
-    return {
-      matchId: row.matchId,
-      seq: row.seq,
-      commentary: row.commentary,
-      commentaryAt: commentaryAtIso,
-      outboxEventId: outbox.id,
-      streamEvent,
-    };
-  });
+  return {
+    matchId: row.matchId,
+    seq: row.seq,
+    commentary: row.commentary,
+    commentaryAt: commentaryAtIso,
+    outboxEventId: row.outboxEventId,
+    streamEvent,
+  };
 }
 
 /**
@@ -367,6 +494,7 @@ export async function saveBallCommentaries(
   const seen = new Set<string>();
   const ids: string[] = [];
   const texts: string[] = [];
+  const outboxIds: string[] = [];
   for (const item of inputs) {
     const cleaned = item.commentary.trim();
     if (cleaned.length === 0) {
@@ -376,82 +504,92 @@ export async function saveBallCommentaries(
     seen.add(item.ballId);
     ids.push(item.ballId);
     texts.push(cleaned);
+    outboxIds.push(randomUUID());
   }
 
   if (ids.length === 0) return [];
 
-  return prisma.$transaction(async (tx) => {
-    const updatedRows = await tx.$queryRaw<
-      Array<{
-        id: string;
-        matchId: string;
-        seq: number;
-        commentary: string;
-        commentaryAt: Date;
-      }>
-    >`
+  const updatedRows = await prisma.$queryRaw<
+    Array<{
+      id: string;
+      matchId: string;
+      seq: number;
+      commentary: string;
+      commentaryAt: Date;
+      outboxEventId: string;
+    }>
+  >`
+    WITH input_rows AS (
+      SELECT
+        unnest(${ids}::text[]) AS "id",
+        unnest(${texts}::text[]) AS "commentary",
+        unnest(${outboxIds}::text[]) AS "outboxId"
+    ),
+    updated AS (
       UPDATE "Ball" AS b
-      SET "commentary" = v."commentary", "commentaryAt" = NOW()
-      FROM (
-        SELECT unnest(${ids}::text[]) AS "id",
-               unnest(${texts}::text[]) AS "commentary"
-      ) AS v
+      SET "commentary" = v."commentary", "commentaryAt" = timezone('UTC', NOW())
+      FROM input_rows v
       WHERE b."id" = v."id" AND b."commentary" IS NULL
-      RETURNING b."id", b."matchId", b."seq", b."commentary", b."commentaryAt"
-    `;
+      RETURNING b."id", b."matchId", b."seq", b."commentary", b."commentaryAt", v."outboxId"
+    ),
+    ordered AS (
+      SELECT
+        u.*,
+        ROW_NUMBER() OVER (ORDER BY u."matchId" ASC, u."seq" ASC) AS rn
+      FROM updated u
+    ),
+    inserted AS (
+      INSERT INTO "OutboxEvent" (
+        "id", "matchId", "eventType", "aggregateId", "seq",
+        "payload", "status", "attempts", "availableAt", "createdAt"
+      )
+      SELECT
+        o."outboxId",
+        o."matchId",
+        ${OUTBOX_EVENT_TYPES.COMMENTARY_UPDATED},
+        o."id",
+        NULL,
+        jsonb_build_object(
+          'type', 'commentary',
+          'eventId', 'commentary:' || o."matchId" || ':' || o."seq",
+          'matchId', o."matchId",
+          'seq', o."seq",
+          'commentary', o."commentary",
+          'commentaryAt', to_char(o."commentaryAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        ),
+        'PENDING'::"OutboxStatus",
+        0,
+        timezone('UTC', NOW()),
+        timezone('UTC', NOW()) + ((o.rn - 1) * interval '1 millisecond')
+      FROM ordered o
+      RETURNING "id", "aggregateId"
+    )
+    SELECT
+      o."id", o."matchId", o."seq", o."commentary", o."commentaryAt",
+      i."id" AS "outboxEventId"
+    FROM ordered o
+    INNER JOIN inserted i ON i."aggregateId" = o."id"
+    ORDER BY o."matchId" ASC, o."seq" ASC
+  `;
 
-    if (updatedRows.length === 0) {
-      return [];
-    }
-
-    updatedRows.sort((a, b) =>
-      a.matchId === b.matchId ? a.seq - b.seq : a.matchId.localeCompare(b.matchId),
-    );
-
-    const baseMs = Date.now();
-    const outboxRows = updatedRows.map((row, idx) => {
-      const commentaryAtIso = row.commentaryAt.toISOString();
-      const streamEvent: CommentaryStreamEvent = {
-        type: "commentary",
-        eventId: getCommentaryEventKey(row.matchId, row.seq),
-        matchId: row.matchId,
-        seq: row.seq,
-        commentary: row.commentary,
-        commentaryAt: commentaryAtIso,
-      };
-      return {
-        row,
-        commentaryAtIso,
-        streamEvent,
-        data: {
-          matchId: row.matchId,
-          eventType: OUTBOX_EVENT_TYPES.COMMENTARY_UPDATED,
-          aggregateId: row.id,
-          seq: null,
-          payload: streamEvent as unknown as Prisma.InputJsonValue,
-          status: OutboxStatus.PENDING,
-          attempts: 0,
-          createdAt: new Date(baseMs + idx),
-        },
-      };
-    });
-
-    const created = await tx.outboxEvent.createManyAndReturn({
-      data: outboxRows.map((item) => item.data),
-      select: { id: true, aggregateId: true },
-    });
-    const outboxIdByBallId = new Map(
-      created.map((row) => [row.aggregateId, row.id]),
-    );
-
-    return outboxRows.map((item) => ({
-      matchId: item.row.matchId,
-      seq: item.row.seq,
-      commentary: item.row.commentary,
-      commentaryAt: item.commentaryAtIso,
-      outboxEventId: outboxIdByBallId.get(item.row.id) ?? "",
-      streamEvent: item.streamEvent,
-    }));
+  return updatedRows.map((row) => {
+    const commentaryAtIso = row.commentaryAt.toISOString();
+    const streamEvent: CommentaryStreamEvent = {
+      type: "commentary",
+      eventId: getCommentaryEventKey(row.matchId, row.seq),
+      matchId: row.matchId,
+      seq: row.seq,
+      commentary: row.commentary,
+      commentaryAt: commentaryAtIso,
+    };
+    return {
+      matchId: row.matchId,
+      seq: row.seq,
+      commentary: row.commentary,
+      commentaryAt: commentaryAtIso,
+      outboxEventId: row.outboxEventId,
+      streamEvent,
+    };
   });
 }
 

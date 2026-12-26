@@ -1,5 +1,6 @@
 import {
   buildCommentaryMatchContext,
+  extendCommentaryMatchContext,
   getCommentaryBacklogSnapshot,
   listBallsNeedingCommentary,
   saveBallCommentaries,
@@ -26,7 +27,7 @@ const COMMENTARY_SYSTEM_PROMPT = [
 
 const METRICS_WINDOW_MS = 60_000;
 const MAX_TIMING_SAMPLES = 50;
-const CONTEXT_CACHE_TTL_MS = 5_000;
+const CONTEXT_CACHE_TTL_MS = 30_000;
 const BACKLOG_SNAPSHOT_INTERVAL_MS = 5_000;
 const MAX_RECENT_SAVED_IDS = 200;
 const MAX_FLUSH_FAILURES_BEFORE_DROP = 3;
@@ -129,6 +130,7 @@ export interface CommentaryMetricsSnapshot {
   avgProviderGenCompleteMs: number | null;
   avgValidationMs: number | null;
   avgPersistMs: number | null;
+  avgEndToEndMs: number | null;
   totalGenerated: number;
   totalSaved: number;
   totalFailed: number;
@@ -258,6 +260,7 @@ export class CommentaryWorker {
   private readonly providerGenCompleteSamples: number[] = [];
   private readonly validationSamples: number[] = [];
   private readonly persistSamples: number[] = [];
+  private readonly endToEndSamples: number[] = [];
   private readonly backlogHistory: Array<{ atMs: number; depth: number }> = [];
   private readonly validationFailuresByReason = new Map<string, number>();
   private lastBacklogSnapshotAtMs = 0;
@@ -296,13 +299,88 @@ export class CommentaryWorker {
     this.onError = options.onError;
   }
 
-  /** Records an incoming simulator delivery for accurate simulator throughput telemetry. */
-  recordSimulatorBall(seq: number, atMs = Date.now()): void {
+  /**
+   * Records an incoming simulator delivery for accurate throughput telemetry.
+   * When given a full `BallEvent` in Live mode and the pipeline is caught up,
+   * incrementally extends the cached context and dispatches immediately with
+   * zero pre-dispatch DB round-trips.
+   */
+  recordSimulatorBall(seqOrBall: number | BallEvent, atMs = Date.now()): void {
+    const seq = typeof seqOrBall === "number" ? seqOrBall : seqOrBall.seq;
     this.simulatorTimestamps.push(atMs);
     trimWindow(this.simulatorTimestamps, atMs);
     if (this.newestSimulatorSeq === null || seq > this.newestSimulatorSeq) {
       this.newestSimulatorSeq = seq;
     }
+    if (typeof seqOrBall !== "number") {
+      this.tryFastDispatchBall(seqOrBall, atMs);
+    }
+  }
+
+  private tryFastDispatchBall(ball: BallEvent, nowMs: number): void {
+    if (!this.running || this.idlePaused || !this.livePool) return;
+    if (nowMs < this.globalCooldownUntilMs) return;
+    if (this.activeLiveTasks.size >= this.livePool.poolSize) return;
+    if (this.retryState.size > 0) return;
+    if (
+      this.activeLiveTasks.has(ball.id) ||
+      this.inFlightBallIds.has(ball.id) ||
+      this.flushingBallIds.has(ball.id) ||
+      this.recentlySavedBallIds.has(ball.id)
+    ) {
+      return;
+    }
+    const matchKey = `${ball.matchId}:${ball.cycle}`;
+    if (this.orderedBuffers.get(matchKey)?.has(ball.seq)) return;
+
+    const cached = this.matchContextCache.get(ball.matchId);
+    if (!cached || nowMs - cached.fetchedAtMs >= CONTEXT_CACHE_TTL_MS) return;
+    if (!extendCommentaryMatchContext(cached.ctx, ball)) return;
+
+    // Ensure no older unassigned ball exists locally before bypassing the DB scan.
+    for (const existing of this.latestPendingBalls) {
+      if (existing.matchId === ball.matchId && existing.cycle === ball.cycle && existing.seq < ball.seq) {
+        const handled =
+          this.inFlightBallIds.has(existing.id) ||
+          this.flushingBallIds.has(existing.id) ||
+          this.recentlySavedBallIds.has(existing.id) ||
+          Boolean(this.orderedBuffers.get(matchKey)?.has(existing.seq));
+        if (!handled) return;
+      }
+    }
+
+    if (!this.latestPendingBalls.some((b) => b.id === ball.id)) {
+      this.latestPendingBalls = [...this.latestPendingBalls, ball].sort((a, b) =>
+        a.matchId === b.matchId ? a.seq - b.seq : a.matchId.localeCompare(b.matchId),
+      );
+    }
+    this.queueDepth += 1;
+    if (this.oldestPendingSeq === null) {
+      this.oldestPendingSeq = ball.seq;
+      this.oldestPendingAtMs = Date.parse(ball.timestamp);
+    }
+
+    let rateLimited = false;
+    const task = this.executeLiveBall(
+      ball,
+      0,
+      matchKey,
+      cached.ctx,
+      nowMs,
+      {
+        isRateLimited: () => rateLimited,
+        markRateLimited: () => {
+          rateLimited = true;
+        },
+      },
+    ).finally(() => {
+      this.activeLiveTasks.delete(ball.id);
+      if (this.running && !this.idlePaused) {
+        this.scheduleFlush();
+        this.schedulePump();
+      }
+    });
+    this.activeLiveTasks.set(ball.id, task);
   }
 
   /** Returns a concise, secret-free metrics snapshot for `/api/health/details` and logs. */
@@ -361,6 +439,7 @@ export class CommentaryWorker {
       avgProviderGenCompleteMs: average(this.providerGenCompleteSamples),
       avgValidationMs: average(this.validationSamples),
       avgPersistMs: average(this.persistSamples),
+      avgEndToEndMs: average(this.endToEndSamples),
       totalGenerated: this.totalGenerated,
       totalSaved: this.totalSaved,
       totalFailed: this.totalFailed,
@@ -599,6 +678,10 @@ export class CommentaryWorker {
         flushedIds.add(entry.ball.id);
         const saved = savedBySeq.get(entry.ball.seq);
         if (saved) {
+          const ballCreatedMs = Date.parse(entry.ball.timestamp);
+          if (Number.isFinite(ballCreatedMs)) {
+            pushSample(this.endToEndSamples, Math.max(0, Date.now() - ballCreatedMs));
+          }
           if (stats) stats.generated += 1;
           this.recordSavedResult(saved, Date.now());
         } else {

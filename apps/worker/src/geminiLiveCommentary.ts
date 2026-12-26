@@ -417,6 +417,7 @@ export interface LivePoolMetrics {
   poolSize: number;
   readySessions: number;
   busySessions: number;
+  drainingSessions: number;
   rotatingSessions: number;
   queuedRequests: number;
   totalCompleted: number;
@@ -424,6 +425,7 @@ export interface LivePoolMetrics {
   totalRotations: number;
   totalReconnects: number;
   totalAudioChunksDiscarded: number;
+  lateTranscriptionChunks: number;
   paused: boolean;
 }
 
@@ -438,6 +440,14 @@ export interface GeminiLiveSessionPoolOptions {
   retryBaseMs?: number;
   maxBackoffMs?: number;
   temperature?: number;
+  /**
+   * Resolve validated transcripts immediately on `generationComplete` (default: true)
+   * while holding the slot in `draining` state until `turnComplete` arrives so no
+   * interleaved turns are ever sent. Eliminates ~1.8–2.4s of dead wait per delivery.
+   */
+  earlyResolveOnGenerationComplete?: boolean;
+  /** Safety timeout (ms) waiting for `turnComplete` after early resolve (default: 5_000ms). */
+  turnDrainTimeoutMs?: number;
   wsBaseUrl?: string;
   createSocket?: LiveSocketFactory;
   now?: () => number;
@@ -479,7 +489,12 @@ interface QueuedRequest {
   reject: (err: unknown) => void;
 }
 
-type SlotStatus = "closed" | "connecting" | "idle" | "busy" | "rotating";
+type SlotStatus = "closed" | "connecting" | "idle" | "busy" | "draining" | "rotating";
+
+interface DrainingTurnState {
+  correlation: CommentaryCorrelation;
+  timer: NodeJS.Timeout;
+}
 
 interface LiveSessionSlot {
   id: string;
@@ -489,6 +504,7 @@ interface LiveSessionSlot {
   needsRotation: boolean;
   resumptionHandle: string | null;
   activeTurn: PendingTurn | null;
+  draining: DrainingTurnState | null;
   connectAttempts: number;
   nextConnectAtMs: number;
   summaryForRotation: (() => Promise<CommentaryMatchSummary | null>) | null;
@@ -548,6 +564,8 @@ export class GeminiLiveSessionPool {
   private readonly retryBaseMs: number;
   private readonly maxBackoffMs: number;
   private readonly temperature: number;
+  private readonly earlyResolveOnGenerationComplete: boolean;
+  private readonly turnDrainTimeoutMs: number;
   private readonly wsBaseUrl: string;
   private readonly createSocket: LiveSocketFactory;
   private readonly now: () => number;
@@ -566,6 +584,7 @@ export class GeminiLiveSessionPool {
   private totalRotations = 0;
   private totalReconnects = 0;
   private totalAudioChunksDiscarded = 0;
+  private totalLateTranscriptionChunks = 0;
 
   constructor(options: GeminiLiveSessionPoolOptions) {
     if (!options.apiKey || options.apiKey.trim().length === 0) {
@@ -584,6 +603,8 @@ export class GeminiLiveSessionPool {
     this.retryBaseMs = options.retryBaseMs ?? 2000;
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000;
     this.temperature = options.temperature ?? 0.4;
+    this.earlyResolveOnGenerationComplete = options.earlyResolveOnGenerationComplete ?? true;
+    this.turnDrainTimeoutMs = options.turnDrainTimeoutMs ?? 5_000;
     this.wsBaseUrl = options.wsBaseUrl ?? GEMINI_LIVE_WS_BASE_URL;
     this.createSocket = options.createSocket ?? DEFAULT_WS_FACTORY;
     this.now = options.now ?? (() => Date.now());
@@ -599,6 +620,7 @@ export class GeminiLiveSessionPool {
         needsRotation: false,
         resumptionHandle: null,
         activeTurn: null,
+        draining: null,
         connectAttempts: 0,
         nextConnectAtMs: 0,
         summaryForRotation: null,
@@ -617,16 +639,19 @@ export class GeminiLiveSessionPool {
   get metrics(): LivePoolMetrics {
     let readySessions = 0;
     let busySessions = 0;
+    let drainingSessions = 0;
     let rotatingSessions = 0;
     for (const slot of this.slots) {
       if (slot.status === "idle") readySessions += 1;
       else if (slot.status === "busy") busySessions += 1;
+      else if (slot.status === "draining") drainingSessions += 1;
       else if (slot.status === "rotating") rotatingSessions += 1;
     }
     return {
       poolSize: this.poolSize,
       readySessions,
       busySessions,
+      drainingSessions,
       rotatingSessions,
       queuedRequests: this.queue.length,
       totalCompleted: this.totalCompleted,
@@ -634,6 +659,7 @@ export class GeminiLiveSessionPool {
       totalRotations: this.totalRotations,
       totalReconnects: this.totalReconnects,
       totalAudioChunksDiscarded: this.totalAudioChunksDiscarded,
+      lateTranscriptionChunks: this.totalLateTranscriptionChunks,
       paused: this.paused,
     };
   }
@@ -648,7 +674,27 @@ export class GeminiLiveSessionPool {
     return Math.min(this.maxBackoffMs, Math.round(exp * jitterFactor));
   }
 
+  private clearDraining(slot: LiveSessionSlot): void {
+    if (!slot.draining) return;
+    clearTimeout(slot.draining.timer);
+    slot.draining = null;
+  }
+
+  private finishDraining(slot: LiveSessionSlot): void {
+    if (!slot.draining) return;
+    this.clearDraining(slot);
+    if (slot.status === "draining") {
+      slot.status = "idle";
+    }
+    if (slot.needsRotation && !this.closing && !this.paused && !slot.activeTurn) {
+      void this.rotateSlot(slot).finally(() => this.drainQueue());
+    } else {
+      this.drainQueue();
+    }
+  }
+
   private closeSocketSafely(slot: LiveSessionSlot, code = 1000, reason = ""): void {
+    this.clearDraining(slot);
     slot.clearSetupTimer?.();
     slot.clearSetupTimer = null;
     const detach = slot.detachListeners;
@@ -852,9 +898,8 @@ export class GeminiLiveSessionPool {
         }
 
         const turn = slot.activeTurn;
-        if (!turn) return;
 
-        if (msg["usageMetadata"] && typeof msg["usageMetadata"] === "object") {
+        if (turn && msg["usageMetadata"] && typeof msg["usageMetadata"] === "object") {
           turn.usageMetadata = msg["usageMetadata"] as Record<string, unknown>;
         }
 
@@ -874,6 +919,27 @@ export class GeminiLiveSessionPool {
           | undefined;
         if (!sc) return;
 
+        // If the active turn already resolved on generationComplete, safely drain
+        // remaining audio until turnComplete without overlapping the next turn.
+        if (!turn) {
+          if (slot.draining) {
+            if (typeof sc.outputTranscription?.text === "string" && sc.outputTranscription.text.trim().length > 0) {
+              this.totalLateTranscriptionChunks += 1;
+            }
+            if (Array.isArray(sc.modelTurn?.parts)) {
+              for (const part of sc.modelTurn.parts) {
+                if (part?.inlineData?.data) {
+                  this.totalAudioChunksDiscarded += 1;
+                }
+              }
+            }
+            if (sc.turnComplete) {
+              this.finishDraining(slot);
+            }
+          }
+          return;
+        }
+
         if (typeof sc.outputTranscription?.text === "string" && sc.outputTranscription.text.length > 0) {
           turn.transcriptParts.push(sc.outputTranscription.text);
         }
@@ -890,10 +956,17 @@ export class GeminiLiveSessionPool {
 
         if (sc.generationComplete && turn.generationCompleteMs === null) {
           turn.generationCompleteMs = Math.max(0, this.now() - turn.startedAtMs);
+          if (this.earlyResolveOnGenerationComplete) {
+            this.tryEarlyResolveTurn(slot);
+          }
         }
 
         if (sc.turnComplete) {
-          this.completeActiveTurn(slot);
+          if (slot.activeTurn) {
+            this.completeActiveTurn(slot);
+          } else if (slot.draining) {
+            this.finishDraining(slot);
+          }
         }
       };
 
@@ -965,8 +1038,11 @@ export class GeminiLiveSessionPool {
           slot.connectAttempts += 1;
           this.failActiveTurn(slot, closeErr);
         } else if (!wasIntentional && !this.closing && !this.paused) {
+          this.clearDraining(slot);
           slot.nextConnectAtMs = this.now() + this.computeReconnectBackoffMs(slot.connectAttempts + 1);
           slot.connectAttempts += 1;
+        } else {
+          this.clearDraining(slot);
         }
       };
 
@@ -980,6 +1056,62 @@ export class GeminiLiveSessionPool {
         ws.removeEventListener?.("error", onError as (...args: unknown[]) => void);
         ws.removeEventListener?.("close", onClose as (...args: unknown[]) => void);
       };
+    });
+  }
+
+  private tryEarlyResolveTurn(slot: LiveSessionSlot): void {
+    const turn = slot.activeTurn;
+    if (!turn) return;
+    const rawTranscript = turn.transcriptParts.join("");
+    if (rawTranscript.trim().length === 0) return;
+
+    const validationStartMs = this.now();
+    const validation = validateLiveCommentaryTranscript(rawTranscript, turn.context);
+    const validationMs = Math.max(0, this.now() - validationStartMs);
+    if (!validation.valid || !validation.text) {
+      // Wait for turnComplete before rejecting in case final chunks arrive late.
+      return;
+    }
+
+    const latencyMs = Math.max(0, this.now() - turn.startedAtMs);
+    const queueWaitMs = Math.max(0, turn.startedAtMs - turn.enqueuedAtMs);
+    slot.activeTurn = null;
+    clearTimeout(turn.timer);
+
+    this.totalCompleted += 1;
+    slot.completedInSession += 1;
+    if (slot.completedInSession >= this.rotateAfterDeliveries) {
+      slot.needsRotation = true;
+    }
+
+    const drainTimer = setTimeout(() => {
+      if (!slot.draining) return;
+      this.clearDraining(slot);
+      slot.needsRotation = true;
+      this.closeSocketSafely(slot, 1000, "turn_drain_timeout");
+      slot.status = "closed";
+      if (!this.closing && !this.paused) {
+        this.drainQueue();
+      }
+    }, this.turnDrainTimeoutMs);
+
+    slot.status = "draining";
+    slot.draining = {
+      correlation: { ...turn.correlation },
+      timer: drainTimer,
+    };
+
+    turn.resolve({
+      correlation: { ...turn.correlation },
+      text: validation.text,
+      model: this.model,
+      sessionId: slot.id,
+      latencyMs,
+      queueWaitMs,
+      validationMs,
+      generationCompleteMs: turn.generationCompleteMs,
+      audioChunksDiscarded: turn.audioChunksDiscarded,
+      usageMetadata: turn.usageMetadata,
     });
   }
 
@@ -1052,7 +1184,7 @@ export class GeminiLiveSessionPool {
    * Never interrupts a busy slot.
    */
   private async rotateSlot(slot: LiveSessionSlot): Promise<void> {
-    if (slot.activeTurn || slot.status === "busy" || slot.status === "rotating") {
+    if (slot.activeTurn || slot.draining || slot.status === "busy" || slot.status === "draining" || slot.status === "rotating") {
       slot.needsRotation = true;
       return;
     }

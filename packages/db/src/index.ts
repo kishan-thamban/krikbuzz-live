@@ -43,6 +43,7 @@ export {
 } from "./outbox.js";
 export {
   buildCommentaryMatchContext,
+  extendCommentaryMatchContext,
   getCommentaryBacklogSnapshot,
   listBallsNeedingCommentary,
   saveBallCommentaries,
@@ -53,6 +54,7 @@ export {
   type CommentaryMatchContext,
   type CommentaryMatchSummary,
   type CommentaryRecentOutcome,
+  type CommentaryRunningState,
   type CommentaryScoreAfterDelivery,
   type SaveCommentaryResult,
 } from "./commentary.js";
