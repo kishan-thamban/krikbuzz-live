@@ -170,8 +170,16 @@ export function startWorkerRuntime(
     baseBackoffMs: env.outboxBackoffBaseMs,
     retentionDays: env.outboxRetentionDays,
     onPublished: (event, channel) => {
+      const payloadSeq =
+        event.payload &&
+        typeof event.payload === "object" &&
+        !Array.isArray(event.payload) &&
+        typeof (event.payload as { seq?: unknown }).seq === "number"
+          ? (event.payload as { seq: number }).seq
+          : null;
+      const seqLabel = event.seq ?? payloadSeq ?? "null";
       console.log(
-        `[outbox] published ${event.eventType} seq=${event.seq ?? "null"} -> ${channel}`,
+        `[outbox] published ${event.eventType} seq=${seqLabel} -> ${channel}`,
       );
     },
     onError: (err, event) => {

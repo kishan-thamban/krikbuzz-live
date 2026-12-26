@@ -22,6 +22,7 @@ import {
   DEFAULT_WS_FACTORY,
   describeLiveFrameType,
   GeminiLiveSessionPool,
+  normalizeBroadcastLeadIn,
   sanitizeLiveErrorMessage,
   validateLiveCommentaryTranscript,
   type LiveSocket,
@@ -254,7 +255,7 @@ describe("Gemini Live delivery context and grounding validation", () => {
         "Wicket! Mitchell Starc beats Rohit Sharma.",
         dotCtx,
       ),
-    ).toMatchObject({ valid: false, reason: "multiple_sentences" });
+    ).toMatchObject({ valid: false, reason: "unsupported_wicket_claim" });
     expect(
       validateLiveCommentaryTranscript(
         "Mitchell Starc takes a wicket as Rohit Sharma departs.",
@@ -420,6 +421,81 @@ describe("Gemini Live delivery context and grounding validation", () => {
     expect(validateLiveCommentaryTranscript(midPhrase, fourCtx)).toMatchObject({
       valid: false,
       reason: "multiple_sentences",
+    });
+  });
+
+  it("normalizes single-tag cricket exclamation lead-ins while keeping all grounding and multi-sentence checks strict", () => {
+    expect(normalizeBroadcastLeadIn("FOUR! Rohit Sharma drives through cover.")).toBe(
+      "Four — Rohit Sharma drives through cover.",
+    );
+    expect(normalizeBroadcastLeadIn("WICKET! Mitchell Starc bowls Rohit Sharma.")).toBe(
+      "Wicket — Mitchell Starc bowls Rohit Sharma.",
+    );
+    expect(normalizeBroadcastLeadIn("NO BALL! Mitchell Starc oversteps the crease.")).toBe(
+      "No ball — Mitchell Starc oversteps the crease.",
+    );
+    // Unmatched lead-in stays untouched
+    expect(normalizeBroadcastLeadIn("Wow! What a shot from Rohit Sharma.")).toBe(
+      "Wow! What a shot from Rohit Sharma.",
+    );
+
+    const fourCtx = buildGeminiLiveDeliveryContext(
+      makeBall({ runs: 4, totalRuns: 4, batter: "Rohit Sharma", bowler: "Mitchell Starc" }),
+    );
+    expect(
+      validateLiveCommentaryTranscript("FOUR! Rohit Sharma drives through cover.", fourCtx),
+    ).toEqual({
+      valid: true,
+      text: "Four — Rohit Sharma drives through cover.",
+    });
+
+    const sixCtx = buildGeminiLiveDeliveryContext(
+      makeBall({ runs: 6, totalRuns: 6, batter: "Rohit Sharma", bowler: "Mitchell Starc" }),
+    );
+    expect(
+      validateLiveCommentaryTranscript("SIX! Rohit Sharma launches it over long-on.", sixCtx),
+    ).toEqual({
+      valid: true,
+      text: "Six — Rohit Sharma launches it over long-on.",
+    });
+
+    // Multi-sentence output after a lead-in is STILL rejected
+    expect(
+      validateLiveCommentaryTranscript(
+        "FOUR! Rohit Sharma drives through cover. The crowd loves it.",
+        fourCtx,
+      ),
+    ).toMatchObject({ valid: false, reason: "multiple_sentences" });
+
+    // Grounding violation inside normalized wicket lead-in is STILL rejected
+    const wicketNoTotal = buildGeminiLiveDeliveryContext(
+      makeBall({ wicket: true, dismissalType: "BOWLED", dismissedBatter: "Rohit Sharma" }),
+    );
+    expect(
+      validateLiveCommentaryTranscript(
+        "WICKET! Mitchell Starc bowls Rohit Sharma for 0.",
+        wicketNoTotal,
+      ),
+    ).toMatchObject({ valid: false, reason: "unsupported_batter_total" });
+
+    // Valid wicket lead-in WITH authoritative batterTotalRuns passes
+    const wicketWithTotal = buildGeminiLiveDeliveryContext(
+      makeBall({ wicket: true, dismissalType: "BOWLED", dismissedBatter: "Rohit Sharma" }),
+      {
+        scoreAfterDelivery: { runs: 4, wickets: 1, overs: "0.3" },
+        wicketsAfterDelivery: 1,
+        batterTotalRuns: 4,
+        bowlerFigures: { overs: "0.3", runsConceded: 4, wickets: 1 },
+      },
+    );
+    expect(
+      validateLiveCommentaryTranscript(
+        "WICKET! Mitchell Starc bowls Rohit Sharma for 4, leaving India 4/1.",
+        wicketWithTotal,
+      ),
+    ).toEqual({
+      valid: true,
+      text: "Wicket — Mitchell Starc bowls Rohit Sharma for 4, leaving India 4/1.",
     });
   });
 
@@ -1476,6 +1552,215 @@ describe("CommentaryWorker + GeminiLiveSessionPool DB integration", () => {
     expect(res2.inspected).toBe(0);
     expect(res2.rateLimitPaused).toBe(true);
     expect(sockets.length).toBe(socketsBefore);
+
+    await worker.stop();
+  });
+
+  it("releases buffered newer commentary after maxOrderWaitFailures and scans past stalled batchSize=3 balls", async () => {
+    const balls = [];
+    for (let i = 0; i < 4; i += 1) {
+      balls.push(
+        await appendNextBall(prisma, {
+          matchId: "demo",
+          autoLoop: true,
+          draft: {
+            runs: i === 1 ? 4 : 0,
+            wideRuns: 0,
+            noBallRuns: 0,
+            byeRuns: 0,
+            legByeRuns: 0,
+            penaltyRuns: 0,
+            wicket: false,
+            dismissalType: null,
+            dismissedBatter: null,
+          },
+        }),
+      );
+    }
+
+    const sockets: MockLiveSocket[] = [];
+    const pool = new GeminiLiveSessionPool({
+      apiKey: "test-secret-key",
+      poolSize: 3,
+      createSocket: (url) => {
+        const s = new MockLiveSocket(url);
+        sockets.push(s);
+        queueMicrotask(() => {
+          s.emitOpen();
+          queueMicrotask(() => s.emitMessage({ setupComplete: {} }));
+        });
+        return s;
+      },
+    });
+
+    const savedSeqs: number[] = [];
+    const worker = new CommentaryWorker({
+      prisma,
+      livePool: pool,
+      batchSize: 3,
+      retryBaseMs: 200,
+      maxOrderWaitFailures: 2,
+      orderStallTimeoutMs: 15_000,
+      onCommentarySaved: (saved) => savedSeqs.push(saved.seq),
+    });
+
+    const socketForBallNumber = (ballNum: number, seenTurns: number[]) => {
+      const found = sockets.find(
+        (s, idx) =>
+          s.clientTurns.length > (seenTurns[idx] ?? 0) &&
+          JSON.stringify(s.clientTurns[s.clientTurns.length - 1]).includes(
+            `\\"ballNumber\\":${ballNum}`,
+          ),
+      );
+      if (!found) throw new Error(`No socket found for ballNumber=${ballNum}`);
+      return found;
+    };
+
+    // Tick 1: seq=1 fails once (multiple_sentences), seq=2 and seq=3 succeed and wait in buffer.
+    const seen1 = sockets.map((s) => s.clientTurns.length);
+    const t1 = worker.tick(1000);
+    await waitFor(() => sockets.length === 3 && sockets.every((s) => s.clientTurns.length === 1));
+    socketForBallNumber(1, seen1).emitMessage({
+      serverContent: {
+        outputTranscription: { text: "First sentence here. Completely different second sentence." },
+        turnComplete: true,
+      },
+    });
+    socketForBallNumber(2, seen1).emitMessage({
+      serverContent: {
+        outputTranscription: { text: "FOUR! Driven crisply through the covers for four." },
+        turnComplete: true,
+      },
+    });
+    socketForBallNumber(3, seen1).emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Tight dot ball on the third delivery." },
+        turnComplete: true,
+      },
+    });
+    const r1 = await t1;
+    expect(r1.failed).toBe(1);
+    expect(r1.generated).toBe(0);
+    expect(savedSeqs).toEqual([]);
+
+    // Tick 2: seq=1 fails a SECOND time AND wider Live scan picks up seq=4 even though batchSize=3!
+    // Once seq=1 reaches maxOrderWaitFailures=2, buffered [2, 3, 4] flush in ascending order.
+    const seen2 = sockets.map((s) => s.clientTurns.length);
+    const t2 = worker.tick(1500);
+    await waitFor(
+      () =>
+        sockets.reduce((sum, s, idx) => sum + (s.clientTurns.length - (seen2[idx] ?? 0)), 0) === 2,
+    );
+    socketForBallNumber(1, seen2).emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Still two sentences. Second distinct sentence." },
+        turnComplete: true,
+      },
+    });
+    socketForBallNumber(4, seen2).emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Calm defense back down the pitch for no run." },
+        turnComplete: true,
+      },
+    });
+    const r2 = await t2;
+    expect(r2.failed).toBe(1);
+    expect(r2.generated).toBe(3);
+    expect(savedSeqs).toEqual([2, 3, 4]);
+
+    const afterStall = await prisma.ball.findMany({ orderBy: { seq: "asc" } });
+    expect(afterStall[0]?.commentary).toBeNull();
+    expect(afterStall[1]?.commentary).toBe("Four — Driven crisply through the covers for four.");
+    expect(afterStall[2]?.commentary).toBe("Tight dot ball on the third delivery.");
+    expect(afterStall[3]?.commentary).toBe("Calm defense back down the pitch for no run.");
+
+    // Tick 3: seq=1 recovers after backoff without duplicating seq=2, 3, 4.
+    const seen3 = sockets.map((s) => s.clientTurns.length);
+    const t3 = worker.tick(3000);
+    await waitFor(
+      () =>
+        sockets.reduce((sum, s, idx) => sum + (s.clientTurns.length - (seen3[idx] ?? 0)), 0) === 1,
+    );
+    socketForBallNumber(1, seen3).emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Good length opening dot ball to start the over." },
+        turnComplete: true,
+      },
+    });
+    const r3 = await t3;
+    expect(r3.generated).toBe(1);
+    expect(savedSeqs).toEqual([2, 3, 4, 1]);
+
+    const outbox = await prisma.outboxEvent.findMany({
+      where: { eventType: "COMMENTARY_UPDATED" },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(outbox).toHaveLength(4);
+    expect(outbox.map((o) => (o.payload as { seq: number }).seq)).toEqual([2, 3, 4, 1]);
+    expect(balls).toHaveLength(4);
+
+    await worker.stop();
+  });
+
+  it("releases buffered commentary once orderStallTimeoutMs elapses even before maxOrderWaitFailures", async () => {
+    await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 0, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: false, dismissalType: null, dismissedBatter: null },
+    });
+    await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 1, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: false, dismissalType: null, dismissedBatter: null },
+    });
+
+    const sockets: MockLiveSocket[] = [];
+    const pool = new GeminiLiveSessionPool({
+      apiKey: "test-secret-key",
+      poolSize: 2,
+      createSocket: (url) => {
+        const s = new MockLiveSocket(url);
+        sockets.push(s);
+        queueMicrotask(() => {
+          s.emitOpen();
+          queueMicrotask(() => s.emitMessage({ setupComplete: {} }));
+        });
+        return s;
+      },
+    });
+
+    const savedSeqs: number[] = [];
+    const worker = new CommentaryWorker({
+      prisma,
+      livePool: pool,
+      batchSize: 5,
+      retryBaseMs: 60_000,
+      maxOrderWaitFailures: 5,
+      orderStallTimeoutMs: 10_000,
+      onCommentarySaved: (saved) => savedSeqs.push(saved.seq),
+    });
+
+    const t1 = worker.tick(1000);
+    await waitFor(() => sockets.length === 2 && sockets.every((s) => s.clientTurns.length === 1));
+    const socketForBallNumber = (ballNum: number) =>
+      sockets.find((s) =>
+        JSON.stringify(s.clientTurns[0]).includes(`\\"ballNumber\\":${ballNum}`),
+      )!;
+    socketForBallNumber(1).emitUnexpectedClose(1006, "temporary drop");
+    socketForBallNumber(2).emitMessage({
+      serverContent: { outputTranscription: { text: "Single pushed into the leg side." }, turnComplete: true },
+    });
+    const r1 = await t1;
+    expect(r1.failed).toBe(1);
+    expect(r1.generated).toBe(0);
+
+    // At +10s (orderStallTimeoutMs elapsed), seq=2 flushes even while seq=1 is still in backoff,
+    // and ZERO duplicate Gemini calls are dispatched for seq=2.
+    const turnsBeforeFlush = sockets.reduce((sum, s) => sum + s.clientTurns.length, 0);
+    const r2 = await worker.tick(11_000);
+    expect(r2.generated).toBe(1);
+    expect(savedSeqs).toEqual([2]);
+    expect(sockets.reduce((sum, s) => sum + s.clientTurns.length, 0)).toBe(turnsBeforeFlush);
 
     await worker.stop();
   });

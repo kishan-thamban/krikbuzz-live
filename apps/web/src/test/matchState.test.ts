@@ -125,15 +125,30 @@ describe("matchState stream reducer", () => {
     expect(state.orderedBalls[0]?.commentary).toBe("Cracked through cover for four!");
     expect(state.lastBallSeq).toBe(1);
 
-    // Commentary for unknown seq is ignored safely
-    const untouched = applyCommentaryEvent(state, {
+    // Commentary for unknown seq is buffered safely without creating ghost balls or changing lastBallSeq
+    const buffered = applyCommentaryEvent(state, {
       type: "commentary",
       matchId: "demo",
       seq: 99,
       commentary: "Ghost ball",
       commentaryAt: "2026-12-23T05:00:03.000Z",
     });
-    expect(untouched).toBe(state);
+    expect(buffered.orderedBalls.map((b) => b.seq)).toEqual([1]);
+    expect(buffered.lastBallSeq).toBe(1);
+    expect(buffered.pendingCommentaryBySeq.get(99)).toEqual({
+      commentary: "Ghost ball",
+      commentaryAt: "2026-12-23T05:00:03.000Z",
+    });
+    // Duplicate buffered commentary is a no-op
+    expect(
+      applyCommentaryEvent(buffered, {
+        type: "commentary",
+        matchId: "demo",
+        seq: 99,
+        commentary: "Ghost ball",
+        commentaryAt: "2026-12-23T05:00:03.000Z",
+      }),
+    ).toBe(buffered);
 
     // Chat event dedupes by id and never modifies lastBallSeq
     state = applyChatEvent(state, {
@@ -243,5 +258,63 @@ describe("matchState stream reducer", () => {
     expect(verma).toMatchObject({ runs: 0, balls: 0, dismissed: true, dismissalType: "RUN_OUT" });
     // Run-out is NOT credited to bowler; wide counts against bowler runs but not legal balls
     expect(singh).toMatchObject({ overs: "0.4", runs: 11, wickets: 1 });
+  });
+
+  it("buffers out-of-order commentary, hydrates on ball/snapshot arrival, and bounds pending keys", () => {
+    let state = createEmptyMatchStreamState();
+
+    // Commentary arrives BEFORE its live ball event (seq 10) and BEFORE a snapshot (seq 11)
+    state = applyCommentaryEvent(state, {
+      type: "commentary",
+      eventId: "commentary:demo:10",
+      matchId: "demo",
+      seq: 10,
+      commentary: "FOUR — punched cleanly down the ground.",
+      commentaryAt: "2026-12-23T05:01:00.000Z",
+    });
+    state = applyCommentaryEvent(state, {
+      type: "commentary",
+      eventId: "commentary:demo:11",
+      matchId: "demo",
+      seq: 11,
+      commentary: "Solid dot ball back to the bowler.",
+      commentaryAt: "2026-12-23T05:01:03.000Z",
+    });
+    expect(state.orderedBalls).toHaveLength(0);
+    expect(state.lastBallSeq).toBe(0);
+    expect(state.pendingCommentaryBySeq.size).toBe(2);
+
+    // Live ball event for seq 10 arrives with commentary: null -> hydrates immediately and clears buffer
+    state = applyBallEvent(state, {
+      type: "ball",
+      eventId: "ball:demo:10",
+      ...makeBall({ seq: 10, runs: 4, commentary: null }),
+    });
+    expect(state.orderedBalls.map((b) => b.seq)).toEqual([10]);
+    expect(state.orderedBalls[0]?.commentary).toBe("FOUR — punched cleanly down the ground.");
+    expect(state.orderedBalls[0]?.commentaryAt).toBe("2026-12-23T05:01:00.000Z");
+    expect(state.pendingCommentaryBySeq.has(10)).toBe(false);
+    expect(state.lastBallSeq).toBe(10);
+
+    // Snapshot arrives with seq 11 commentary: null -> hydrates immediately and clears buffer
+    state = mergeBallsSnapshot(state, [makeBall({ seq: 11, runs: 0, commentary: null })]);
+    expect(state.orderedBalls.map((b) => b.seq)).toEqual([10, 11]);
+    expect(state.orderedBalls[1]?.commentary).toBe("Solid dot ball back to the bowler.");
+    expect(state.pendingCommentaryBySeq.has(11)).toBe(false);
+    expect(state.lastBallSeq).toBe(11);
+
+    // Pending buffer is bounded at 200 entries (evicts oldest)
+    for (let seq = 100; seq < 320; seq += 1) {
+      state = applyCommentaryEvent(state, {
+        type: "commentary",
+        matchId: "demo",
+        seq,
+        commentary: `Ball ${seq} commentary`,
+        commentaryAt: "2026-12-23T05:02:00.000Z",
+      });
+    }
+    expect(state.pendingCommentaryBySeq.size).toBe(200);
+    expect(state.pendingCommentaryBySeq.has(100)).toBe(false);
+    expect(state.pendingCommentaryBySeq.has(319)).toBe(true);
   });
 });

@@ -74,6 +74,17 @@ export interface CommentaryWorkerOptions {
   maxRateLimitBackoffMs?: number;
   /** Maximum buffered out-of-order completions per match:cycle before pausing new dispatches. */
   maxOrderedBufferSize?: number;
+  /**
+   * Consecutive failures on an earlier sequence before newer buffered commentary
+   * is released in ascending order so a single rejected ball cannot permanently
+   * stall the live match feed (default: 2).
+   */
+  maxOrderWaitFailures?: number;
+  /**
+   * Maximum age (ms) a buffered delivery waits behind a missing/failing earlier
+   * sequence before flushing in ascending order (default: 15_000ms).
+   */
+  orderStallTimeoutMs?: number;
   /** Optional idle guard; when returning false, ticks are skipped and Live pool pauses cleanly. */
   shouldPoll?: () => boolean;
   onCommentarySaved?: (result: SaveCommentaryResult) => void;
@@ -105,6 +116,8 @@ export class CommentaryWorker {
   private readonly maxRetryBackoffMs: number;
   private readonly maxRateLimitBackoffMs: number;
   private readonly maxOrderedBufferSize: number;
+  private readonly maxOrderWaitFailures: number;
+  private readonly orderStallTimeoutMs: number;
   private readonly maxRetryAfterMs = 60 * 60 * 1000;
   private readonly shouldPoll?: () => boolean;
   private readonly onCommentarySaved?: (result: SaveCommentaryResult) => void;
@@ -117,13 +130,17 @@ export class CommentaryWorker {
    * persisted and emitted to the outbox strictly in ascending `seq` order.
    * Buffered entries remain `commentary IS NULL` in PostgreSQL until flushed,
    * so crashes/restarts safely recover them.
+   * If an earlier delivery repeatedly fails (>= maxOrderWaitFailures) or stalls
+   * (>= orderStallTimeoutMs), newer buffered deliveries are released in ascending
+   * order so one rejected ball can never freeze the entire live match feed.
    */
   private readonly orderedBuffers = new Map<
     string,
-    Map<number, { ball: BallEvent; text: string }>
+    Map<number, { ball: BallEvent; text: string; bufferedAtMs: number }>
   >();
   private globalCooldownUntilMs = 0;
   private globalRateLimitHits = 0;
+  private lastTickHadPendingWork = false;
   private timer: NodeJS.Timeout | null = null;
   private activeTick: Promise<CommentaryTickStats> | null = null;
   private running = false;
@@ -146,6 +163,8 @@ export class CommentaryWorker {
       this.livePool ? this.livePool.poolSize : 1,
       options.maxOrderedBufferSize ?? (this.livePool ? this.livePool.poolSize * 4 : 12),
     );
+    this.maxOrderWaitFailures = Math.max(1, options.maxOrderWaitFailures ?? 2);
+    this.orderStallTimeoutMs = Math.max(1, options.orderStallTimeoutMs ?? 15_000);
     this.shouldPoll = options.shouldPoll;
     this.onCommentarySaved = options.onCommentarySaved;
     this.onError = options.onError;
@@ -181,7 +200,9 @@ export class CommentaryWorker {
     this.onError?.(err, ball);
   }
 
-  private getOrderedBuffer(matchKey: string): Map<number, { ball: BallEvent; text: string }> {
+  private getOrderedBuffer(
+    matchKey: string,
+  ): Map<number, { ball: BallEvent; text: string; bufferedAtMs: number }> {
     let buf = this.orderedBuffers.get(matchKey);
     if (!buf) {
       buf = new Map();
@@ -192,27 +213,41 @@ export class CommentaryWorker {
 
   private async flushOrderedBuffer(
     matchKey: string,
-    pendingSeqsAsc: number[],
+    pendingBallsAsc: BallEvent[],
     nowMs: number,
     stats: CommentaryTickStats,
-  ): Promise<void> {
+  ): Promise<Set<string>> {
+    const flushedIds = new Set<string>();
     const buf = this.orderedBuffers.get(matchKey);
-    if (!buf || buf.size === 0) return;
+    if (!buf || buf.size === 0) return flushedIds;
 
     // Persist strictly in ascending sequence order starting at the earliest still-pending ball.
-    for (const seq of pendingSeqsAsc) {
-      const entry = buf.get(seq);
+    // Only bypass a missing earlier seq if it has repeatedly failed (>= maxOrderWaitFailures)
+    // or buffered entries have waited >= orderStallTimeoutMs — preventing permanent head-of-line blockage.
+    for (const ball of pendingBallsAsc) {
+      const entry = buf.get(ball.seq);
       if (!entry) {
-        // Stop at the first gap so no later delivery is published ahead of an earlier one.
-        break;
+        const failures = this.retryState.get(ball.id)?.failures ?? 0;
+        const oldestBufferedAt = Array.from(buf.values()).reduce(
+          (min, item) => (item.bufferedAtMs < min ? item.bufferedAtMs : min),
+          Number.POSITIVE_INFINITY,
+        );
+        const stalledTooLong =
+          failures >= this.maxOrderWaitFailures ||
+          nowMs - oldestBufferedAt >= this.orderStallTimeoutMs;
+        if (!stalledTooLong) {
+          break;
+        }
+        continue;
       }
       try {
         const saved = await saveBallCommentary(this.prisma, {
           ballId: entry.ball.id,
           commentary: entry.text,
         });
-        buf.delete(seq);
+        buf.delete(ball.seq);
         this.retryState.delete(entry.ball.id);
+        flushedIds.add(entry.ball.id);
         if (saved) {
           stats.generated += 1;
           this.onCommentarySaved?.(saved);
@@ -220,7 +255,7 @@ export class CommentaryWorker {
           stats.skippedDuplicate += 1;
         }
       } catch (err) {
-        buf.delete(seq);
+        buf.delete(ball.seq);
         stats.failed += 1;
         this.recordBallFailure(
           entry.ball,
@@ -235,6 +270,7 @@ export class CommentaryWorker {
     if (buf.size === 0) {
       this.orderedBuffers.delete(matchKey);
     }
+    return flushedIds;
   }
 
   private async runLiveBatch(
@@ -262,9 +298,11 @@ export class CommentaryWorker {
     }
 
     // Flush any previously buffered entries that are now unblocked in strict ascending order.
+    const flushedBallIds = new Set<string>();
     for (const [matchKey, matchBalls] of ballsByMatchCycle) {
-      const pendingSeqsAsc = matchBalls.map((b) => b.seq).sort((a, b) => a - b);
-      await this.flushOrderedBuffer(matchKey, pendingSeqsAsc, nowMs, stats);
+      const pendingBallsAsc = [...matchBalls].sort((a, b) => a.seq - b.seq);
+      const flushed = await this.flushOrderedBuffer(matchKey, pendingBallsAsc, nowMs, stats);
+      for (const id of flushed) flushedBallIds.add(id);
     }
 
     const readyBalls: Array<{ ball: BallEvent; prevFailures: number; matchKey: string }> = [];
@@ -273,6 +311,7 @@ export class CommentaryWorker {
       const matchKey = `${ball.matchId}:${ball.cycle}`;
       const buf = this.orderedBuffers.get(matchKey);
       if (this.inFlightBallIds.has(ball.id)) continue;
+      if (flushedBallIds.has(ball.id)) continue; // Already persisted during pre-dispatch flush.
       if (buf?.has(ball.seq)) continue; // Already generated and awaiting earlier seq flush.
       const retry = this.retryState.get(ball.id);
       if (retry && retry.nextAt > nowMs) {
@@ -292,6 +331,9 @@ export class CommentaryWorker {
       readyBalls.push({ ball, prevFailures: retry?.failures ?? 0, matchKey });
       if (readyBalls.length >= livePool.poolSize) break;
     }
+
+    this.lastTickHadPendingWork =
+      balls.length > readyBalls.length && readyBalls.length > 0;
 
     if (readyBalls.length === 0) return;
 
@@ -342,7 +384,11 @@ export class CommentaryWorker {
         }
 
         // Buffer completion for strict ascending `seq` persistence & outbox emission.
-        this.getOrderedBuffer(matchKey).set(ball.seq, { ball, text: generated.text });
+        this.getOrderedBuffer(matchKey).set(ball.seq, {
+          ball,
+          text: generated.text,
+          bufferedAtMs: nowMs,
+        });
         this.retryState.delete(ball.id);
         if (!rateLimitedInTick && nowMs >= this.globalCooldownUntilMs) {
           this.globalRateLimitHits = 0;
@@ -374,8 +420,8 @@ export class CommentaryWorker {
 
     // Flush completed results strictly in ascending `seq` order per match.
     for (const [matchKey, matchBalls] of ballsByMatchCycle) {
-      const pendingSeqsAsc = matchBalls.map((b) => b.seq).sort((a, b) => a - b);
-      await this.flushOrderedBuffer(matchKey, pendingSeqsAsc, nowMs, stats);
+      const pendingBallsAsc = [...matchBalls].sort((a, b) => a.seq - b.seq);
+      await this.flushOrderedBuffer(matchKey, pendingBallsAsc, nowMs, stats);
     }
   }
 
@@ -395,10 +441,18 @@ export class CommentaryWorker {
     this.ticking = true;
 
     try {
+      // Scan a wider window for Live pool mode so balls in backoff or ordered
+      // buffer never starve newer ready deliveries when batchSize is small (e.g. 3).
+      const queryLimit = this.livePool
+        ? Math.min(50, Math.max(this.batchSize, this.livePool.poolSize * 4, this.maxOrderedBufferSize))
+        : this.batchSize;
       const balls = await listBallsNeedingCommentary(this.prisma, {
-        limit: this.batchSize,
+        limit: queryLimit,
       });
       stats.inspected = balls.length;
+      if (balls.length === 0) {
+        this.lastTickHadPendingWork = false;
+      }
 
       if (this.livePool) {
         await this.runLiveBatch(balls, nowMs, stats);
@@ -531,7 +585,14 @@ export class CommentaryWorker {
 
     const scheduleNext = () => {
       if (!this.running) return;
-      this.timer = setTimeout(runOrSkip, this.pollIntervalMs);
+      // Drain active backlogs promptly instead of sleeping pollIntervalMs between full batches.
+      const delayMs =
+        this.livePool &&
+        this.lastTickHadPendingWork &&
+        Date.now() >= this.globalCooldownUntilMs
+          ? 50
+          : this.pollIntervalMs;
+      this.timer = setTimeout(runOrSkip, delayMs);
     };
 
     runOrSkip();

@@ -220,10 +220,27 @@ export function dedupeExactTrailingPhrase(text: string): string {
 }
 
 /**
+ * Deterministically converts a single cricket exclamation lead-in
+ * (e.g. `"WICKET! Rohit Sharma is bowled..."` or `"FOUR! Rohit drives..."`)
+ * into a single unified broadcast sentence without changing any facts.
+ */
+export function normalizeBroadcastLeadIn(text: string): string {
+  const match = text.match(
+    /^(wicket|four|six|out|wide|no\s+ball|dot\s+ball|boundary|sixer)!\s+(.+)$/i,
+  );
+  if (!match) return text;
+  const rawLead = match[1]!.trim();
+  const lead = rawLead.charAt(0).toUpperCase() + rawLead.slice(1).toLowerCase();
+  const rest = match[2]!.trim();
+  return `${lead} — ${rest}`;
+}
+
+/**
  * Validates a Gemini Live transcript before persistence or publication.
- * Deterministically removes an exact duplicated trailing sentence or clause,
- * then runs all structural and grounding checks. Rejects invalid, ambiguous
- * multi-sentence, metadata-prefixed, overlong, or clearly ungrounded outputs.
+ * Deterministically removes an exact duplicated trailing sentence or clause
+ * and unifies single-tag cricket exclamation lead-ins, then runs all
+ * structural and grounding checks. Rejects invalid, ambiguous multi-sentence,
+ * metadata-prefixed, overlong, or clearly ungrounded outputs.
  */
 export function validateLiveCommentaryTranscript(
   raw: string,
@@ -234,7 +251,7 @@ export function validateLiveCommentaryTranscript(
     return { valid: false, text: null, reason: "empty_transcript" };
   }
 
-  const collapsed = dedupeExactTrailingPhrase(rawCollapsed);
+  const collapsed = normalizeBroadcastLeadIn(dedupeExactTrailingPhrase(rawCollapsed));
 
   if (collapsed.length > MAX_COMMENTARY_LENGTH) {
     return { valid: false, text: null, reason: "exceeds_max_length" };

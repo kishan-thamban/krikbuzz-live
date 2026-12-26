@@ -17,9 +17,12 @@ export type MatchWsStatus =
   | "reconnecting"
   | "disconnected";
 
+const MAX_PENDING_COMMENTARY_KEYS = 200;
+
 export interface MatchStreamState {
   ballsBySeq: Map<number, BallEvent>;
   orderedBalls: BallEvent[];
+  pendingCommentaryBySeq: Map<number, { commentary: string; commentaryAt: string }>;
   lastBallSeq: number;
   chatMessages: ChatMessageRecord[];
   seenChatIds: Set<string>;
@@ -32,6 +35,7 @@ export function createEmptyMatchStreamState(): MatchStreamState {
   return {
     ballsBySeq: new Map<number, BallEvent>(),
     orderedBalls: [],
+    pendingCommentaryBySeq: new Map<number, { commentary: string; commentaryAt: string }>(),
     lastBallSeq: 0,
     chatMessages: [],
     seenChatIds: new Set<string>(),
@@ -55,21 +59,43 @@ export function mergeBallsSnapshot(
 ): MatchStreamState {
   if (incoming.length === 0) return prev;
   const nextMap = new Map(prev.ballsBySeq);
+  let nextPending = prev.pendingCommentaryBySeq;
   let lastSeq = prev.lastBallSeq;
   let changed = false;
 
   for (const ball of incoming) {
     const existing = nextMap.get(ball.seq);
+    const pending = nextPending.get(ball.seq);
     if (!existing) {
-      nextMap.set(ball.seq, ball);
+      const hydrated =
+        !ball.commentary && pending
+          ? {
+              ...ball,
+              commentary: pending.commentary,
+              commentaryAt: pending.commentaryAt,
+            }
+          : ball;
+      nextMap.set(ball.seq, hydrated);
+      if (pending) {
+        if (nextPending === prev.pendingCommentaryBySeq) {
+          nextPending = new Map(prev.pendingCommentaryBySeq);
+        }
+        nextPending.delete(ball.seq);
+      }
       changed = true;
-    } else if (!existing.commentary && ball.commentary) {
+    } else if (!existing.commentary && (ball.commentary || pending)) {
       // Preserve/hydrate newly persisted commentary without duplicating the ball.
       nextMap.set(ball.seq, {
         ...existing,
-        commentary: ball.commentary,
-        commentaryAt: ball.commentaryAt ?? existing.commentaryAt,
+        commentary: ball.commentary ?? pending!.commentary,
+        commentaryAt: ball.commentaryAt ?? pending?.commentaryAt ?? existing.commentaryAt,
       });
+      if (pending) {
+        if (nextPending === prev.pendingCommentaryBySeq) {
+          nextPending = new Map(prev.pendingCommentaryBySeq);
+        }
+        nextPending.delete(ball.seq);
+      }
       changed = true;
     }
     if (ball.seq > lastSeq) {
@@ -85,6 +111,7 @@ export function mergeBallsSnapshot(
     ...prev,
     ballsBySeq: nextMap,
     orderedBalls: toSortedBalls(nextMap),
+    pendingCommentaryBySeq: nextPending,
     lastBallSeq: lastSeq,
     wsError: null,
   };
@@ -116,13 +143,28 @@ export function applyBallEvent(
   }
 
   const nextMap = new Map(prev.ballsBySeq);
-  const { type: _type, eventId: _eventId, ...ball } = event;
+  const { type: _type, eventId: _eventId, ...rawBall } = event;
+  const pending = prev.pendingCommentaryBySeq.get(rawBall.seq);
+  let nextPending = prev.pendingCommentaryBySeq;
+  const ball =
+    !rawBall.commentary && pending
+      ? {
+          ...rawBall,
+          commentary: pending.commentary,
+          commentaryAt: pending.commentaryAt,
+        }
+      : rawBall;
+  if (pending) {
+    nextPending = new Map(prev.pendingCommentaryBySeq);
+    nextPending.delete(rawBall.seq);
+  }
   nextMap.set(ball.seq, ball);
 
   return {
     ...prev,
     ballsBySeq: nextMap,
     orderedBalls: toSortedBalls(nextMap),
+    pendingCommentaryBySeq: nextPending,
     lastBallSeq: Math.max(prev.lastBallSeq, ball.seq),
     wsError: null,
   };
@@ -138,7 +180,26 @@ export function applyCommentaryEvent(
 ): MatchStreamState {
   const existing = prev.ballsBySeq.get(event.seq);
   if (!existing) {
-    return prev;
+    // Buffer commentary briefly in case it arrives ahead of its ball event.
+    const curPending = prev.pendingCommentaryBySeq.get(event.seq);
+    if (curPending?.commentary === event.commentary) {
+      return prev;
+    }
+    const nextPending = new Map(prev.pendingCommentaryBySeq);
+    nextPending.set(event.seq, {
+      commentary: event.commentary,
+      commentaryAt: event.commentaryAt,
+    });
+    if (nextPending.size > MAX_PENDING_COMMENTARY_KEYS) {
+      const oldest = nextPending.keys().next().value;
+      if (oldest !== undefined) {
+        nextPending.delete(oldest);
+      }
+    }
+    return {
+      ...prev,
+      pendingCommentaryBySeq: nextPending,
+    };
   }
   if (existing.commentary === event.commentary) {
     return prev;
