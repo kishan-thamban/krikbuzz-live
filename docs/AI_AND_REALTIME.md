@@ -23,6 +23,7 @@
 ### Atomic Persistence & Live Production Telemetry (`7ed4df5` / `4360e53`)
 - Persisted via single-round-trip atomic PostgreSQL CTE (`saveBallCommentary` / `saveBallCommentaries`) emitting `COMMENTARY_UPDATED` (`OutboxEvent.seq = NULL`, `payload.seq = <ball seq>`).
 - **Measured live production verification (2026-12-26T08:46Z, post-deploy):** `lastBallSeq: 9996`, `lastTickStartIntervalMs: 3000`, `lastCommittedIntervalMs: 3231`, `failedOutboxCount: 0`, `commentaryPerMin: 20` vs `simulatorPerMin: 20`, `backlogLagSeqs: 1`, `backlogTrend: "stable"`, `avgQueueWaitMs: 142 ms`, `avgGenerationMs: 2829 ms`, `avgPersistMs: 492 ms`, `avgEndToEndMs: 4962 ms`, `totalSaved: 82`, `totalRetries: 2`, `totalRateLimitHits: 0`, `lateTranscriptionChunks: 0`. Live WS probe replayed/streamed `seq=9993..10000` with `0` duplicates, `0` out-of-order frames, and live `commentary` events for `9997, 9998, 9999`.
+- **Persistence deadlock hardening:** A live probe at `2026-12-26T10:36Z` caught `CommentaryWorker` stalled with `totalGenerated: 41, totalSaved: 0, bufferedCount: 22, avgPersistMs: null, lastError: null`. `flushOrderedBuffer()` now enforces `persistTimeoutMs = 15_000ms` around `saveBallCommentaries()` (releasing `flushingBallIds` and retrying with backoff on hung DB connections), and `tryFastDispatchBall()` now enforces `maxOrderedBufferSize`.
 - **Earlier steady-state snapshot (2026-12-26T06:53Z):** `avgGenerationMs: 2039 ms`, `avgPersistMs: 320 ms`, `avgEndToEndMs: 3076 ms`, `backlogLagSeqs: 1`, `queueDepth: 0`, `status: "healthy"`, `lateTranscriptionChunks: 0`.
 - **Measured live backlog drain (2026-12-26T07:34Z, post-restart):** `commentaryPerMin: 39` vs `simulatorPerMin: 20` (`backlogTrend: "draining"`, `busySessions: 3`, `totalRateLimitHits: 0`).
 
@@ -60,7 +61,7 @@ All API-side OpenAI-compatible LLM calls (Ask Match + chat moderation) share an 
 
 ## 5. Persistent AI-Powered Innings Summary Archive (G2)
 
-- **Status:** **Implemented and tested locally** (reuses existing Gemini 3.1 Flash Lite `LLM_*` config; adds Prisma migration `20261226160000_add_innings_summary`, applied automatically on Render startup via `db:deploy`; pending live production verification after push/deploy).
+- **Status:** **Verified live in production** (`f54a3da`: `GET /api/matches/demo/innings-history` returned `activeCycle: 54`, `cycle 53 inn 1: completed_with_summary`; `GET .../innings-summary?innings=1&cycle=53` returned `status: "ready"`, `source: "ai"`, `persisted: true`, `hasHeadline: true`, `hasScorecard: true`).
 - **Routes:**
   - `GET /api/matches/:id/innings-history?limit=<1..100>` (ordered newest first, `cycle DESC, innings DESC`, distinguishing `completed_with_summary`, `completed_no_summary`, and `in_progress`).
   - `GET /api/matches/:id/innings-summary?innings=<1|2>&cycle=<int>=1` (returns AI recap, `persisted`/`cached` flags, deterministic `highlights`, and full isolated `scorecard` snapshot for that `(matchId, cycle, innings)`).
@@ -78,7 +79,7 @@ All API-side OpenAI-compatible LLM calls (Ask Match + chat moderation) share an 
 
 ## 6. WebSocket Replay, Ordering & 50-Client Benchmark
 
-- **Protocol:** `/ws?matchId=<id>&since=<seq>` with subscribe-first Redis Pub/Sub handoff (`MatchWebSocketHub` + `OrderedClientStream`).
+- **Protocol:** `/ws?matchId=<id>&since=<seq>` with subscribe-first Redis Pub/Sub handoff (`MatchWebSocketHub` + `OrderedClientStream`) and single-pass JSON pre-serialization per room broadcast (`sendSerializedToClient`).
 - **Recovery:** Sequence gaps trigger bounded PostgreSQL catch-up (`100ms`, max 10 retries); Redis reconnects coalesce follow-up replays via `needsReconnectRecovery`. Frontend `useMatchStream` pairs WS reconnect with online/visibility catch-up and exponential HTTP fallback polling (`4s` → `30s`).
 - **Out-of-order commentary buffering:** `apps/web/src/lib/matchState.ts` buffers commentary events arriving ahead of their ball event (`pendingCommentaryBySeq`, bounded at `200` keys) and hydrates automatically when the ball or snapshot arrives.
 

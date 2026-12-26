@@ -392,4 +392,38 @@ describe("AI-powered innings summary & persistent archive", () => {
     expect(quotaLlm).not.toHaveBeenCalled();
     expect(await ctx.prisma.inningsSummary.count()).toBe(0);
   });
+
+  it("enforces IP rate limit on innings-history/summary and admin rate limit on simulate", async () => {
+    const app = createApp({ env: ctx.env, prisma: ctx.prisma, redis: ctx.redis, llmClient: null });
+
+    // Saturate IP summary rate limit key (limit = 60/60s)
+    await ctx.redis.set("rl:summary:ip:::ffff:127.0.0.1", "60", "EX", 60);
+    await ctx.redis.set("rl:summary:ip:127.0.0.1", "60", "EX", 60);
+
+    const hist429 = await request(app).get("/api/matches/sum1/innings-history");
+    expect(hist429.status).toBe(429);
+    expect(Number(hist429.headers["retry-after"])).toBeGreaterThan(0);
+
+    const sum429 = await request(app).get("/api/matches/sum1/innings-summary?innings=1");
+    expect(sum429.status).toBe(429);
+    expect(Number(sum429.headers["retry-after"])).toBeGreaterThan(0);
+
+    // Create admin user & saturate simulate rate limit (limit = 60/60s)
+    const signup = await request(app).post("/api/auth/signup").send({
+      email: "sim-admin@example.com",
+      password: "StrongPassword123!",
+      name: "Sim Admin",
+    });
+    expect(signup.status).toBe(201);
+    const adminId = signup.body.user.id as string;
+    await ctx.prisma.user.update({ where: { id: adminId }, data: { role: "ADMIN" } });
+    await ctx.redis.set(`rl:simulate:user:${adminId}`, "60", "EX", 60);
+
+    const sim429 = await request(app)
+      .post("/api/matches/sum1/simulate")
+      .set("Authorization", `Bearer ${signup.body.token}`)
+      .send({});
+    expect(sim429.status).toBe(429);
+    expect(Number(sim429.headers["retry-after"])).toBeGreaterThan(0);
+  });
 });

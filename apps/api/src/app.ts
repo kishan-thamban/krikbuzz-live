@@ -145,6 +145,7 @@ export function createApp(deps: AppDependencies): Express {
     createMatchesRouter({
       prisma: deps.prisma,
       jwt,
+      redis: deps.redis,
       webPushEnabled: deps.env.webPush.enabled,
     }),
   );
@@ -168,7 +169,7 @@ export function createApp(deps: AppDependencies): Express {
     }),
   );
   app.use(createAskRouter({ askService, redis: deps.redis, env: deps.env }));
-  app.use(createInningsSummaryRouter({ inningsSummaryService }));
+  app.use(createInningsSummaryRouter({ inningsSummaryService, redis: deps.redis }));
   app.use(createAdminRouter({ prisma: deps.prisma, jwt }));
 
   app.use(notFoundHandler);

@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthModal } from "./components/AuthModal.tsx";
+import { ErrorBoundary } from "./components/ErrorBoundary.tsx";
 import { Navbar } from "./components/Navbar.tsx";
 import { useAuthStore } from "./store/authStore.ts";
 
@@ -47,13 +48,15 @@ export function App() {
       <BrowserRouter>
         <div className="min-h-screen bg-transparent text-text-primary">
           <Navbar />
-          <Suspense fallback={<RouteFallback />}>
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/matches/:id" element={<MatchPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </Suspense>
+          <ErrorBoundary>
+            <Suspense fallback={<RouteFallback />}>
+              <Routes>
+                <Route path="/" element={<HomePage />} />
+                <Route path="/matches/:id" element={<MatchPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
+          </ErrorBoundary>
           <AuthModal />
         </div>
       </BrowserRouter>

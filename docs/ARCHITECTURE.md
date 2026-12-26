@@ -76,6 +76,8 @@ flowchart TB
 | `rl:ask:ip:<ip>` | Per-IP Ask the Match rate limit (`10 / 60s`) |
 | `rl:llm:rpm`, `rl:llm:daily:<YYYY-MM-DD>`, `rl:ask:daily:<YYYY-MM-DD>` | Shared atomic API-side LLM RPM/RPD budgets |
 | `rl:push:user:<userId>` | Push subscription mutation limit (`10 / 60s`) |
+| `rl:simulate:user:<userId>` | Admin simulation endpoint rate limit (`60 / 60s`) |
+| `rl:summary:ip:<ip>` | Per-IP innings summary/history read limit (`60 / 60s`) |
 | `summary:innings:<matchId>:<cycle>:<innings>` | Cached AI innings summary JSON (`TTL=24h`, backed permanently by PostgreSQL `InningsSummary`) |
 | `summary:innings:lock:<matchId>:<cycle>:<innings>` | Cross-instance singleflight generation lock (`TTL=20s`) |
 | `summary:innings:fail:<matchId>:<cycle>:<innings>` | Transient failure cooldown (`TTL=30s`) |

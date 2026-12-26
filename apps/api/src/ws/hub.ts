@@ -648,8 +648,9 @@ export class MatchWebSocketHub {
     const room = this.rooms.get(event.matchId);
     if (!room || room.size === 0) return;
 
+    const serializedEvent = JSON.stringify(event);
     for (const client of Array.from(room)) {
-      this.onBallEventForClient(client, event);
+      this.onBallEventForClient(client, event, serializedEvent);
     }
   }
 
@@ -665,12 +666,13 @@ export class MatchWebSocketHub {
     const room = this.rooms.get(matchId);
     if (!room || room.size === 0) return;
 
+    const serialized = JSON.stringify(payload);
     const maxAuxKeys = 500;
     for (const client of Array.from(room)) {
       if (client.stream.closed || client.seenAuxKeys.has(eventKey)) {
         continue;
       }
-      if (this.sendJsonToClient(client, payload)) {
+      if (this.sendSerializedToClient(client, serialized)) {
         client.seenAuxKeys.add(eventKey);
         if (client.seenAuxKeys.size > maxAuxKeys) {
           const oldest = client.seenAuxKeys.values().next().value;
@@ -685,6 +687,7 @@ export class MatchWebSocketHub {
   protected onBallEventForClient(
     client: ConnectedClient,
     event: BallStreamEvent,
+    serializedEvent?: string,
   ): void {
     if (client.stream.closed || client.stream.hasSeen(event.seq)) {
       return;
@@ -712,7 +715,11 @@ export class MatchWebSocketHub {
 
     // LIVE mode: strictly deliver in-order, else recover gap from PostgreSQL.
     if (event.seq === client.stream.lastSentSeq + 1) {
-      if (this.sendJsonToClient(client, event)) {
+      const sent =
+        serializedEvent !== undefined
+          ? this.sendSerializedToClient(client, serializedEvent)
+          : this.sendJsonToClient(client, event);
+      if (sent) {
         client.stream.markSent(event.seq);
       }
       return;
@@ -731,6 +738,21 @@ export class MatchWebSocketHub {
       }
       void this.recoverFromDatabase(client, false);
     }
+  }
+
+  protected sendSerializedToClient(
+    client: ConnectedClient,
+    serialized: string,
+  ): boolean {
+    if (client.stream.closed || client.socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (client.socket.bufferedAmount > this.maxBufferedAmountBytes) {
+      this.closeClient(client, 1013, "Slow consumer — reconnect from last seq");
+      return false;
+    }
+    client.socket.send(serialized);
+    return true;
   }
 
   protected sendJsonToClient(client: ConnectedClient, payload: unknown): boolean {

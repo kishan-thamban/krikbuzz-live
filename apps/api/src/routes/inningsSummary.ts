@@ -4,8 +4,13 @@ import {
   inningsSummaryQuerySchema,
   matchIdParamSchema,
 } from "@krikbuzz/shared";
+import type { Redis } from "ioredis";
 import { AppError } from "../lib/errors.js";
+import { createIpRateLimitMiddleware } from "../middleware/rateLimit.js";
 import type { InningsSummaryService } from "../services/inningsSummary.js";
+
+const SUMMARY_IP_RATE_LIMIT = 60;
+const SUMMARY_IP_RATE_WINDOW_SECONDS = 60;
 
 function parseMatchId(raw: unknown): string {
   const parsed = matchIdParamSchema.safeParse({ id: raw });
@@ -17,10 +22,20 @@ function parseMatchId(raw: unknown): string {
 
 export function createInningsSummaryRouter(deps: {
   inningsSummaryService: InningsSummaryService;
+  redis?: Redis;
 }): ExpressRouter {
   const router = Router();
+  const summaryLimiter = deps.redis
+    ? createIpRateLimitMiddleware({
+        redis: deps.redis,
+        prefix: "rl:summary:ip",
+        limit: SUMMARY_IP_RATE_LIMIT,
+        windowSeconds: SUMMARY_IP_RATE_WINDOW_SECONDS,
+      })
+    : undefined;
+  const middlewares = summaryLimiter ? [summaryLimiter] : [];
 
-  router.get("/api/matches/:id/innings-history", async (req, res, next) => {
+  router.get("/api/matches/:id/innings-history", ...middlewares, async (req, res, next) => {
     try {
       const matchId = parseMatchId(req.params["id"]);
       const parsedQuery = inningsHistoryQuerySchema.safeParse({
@@ -57,7 +72,7 @@ export function createInningsSummaryRouter(deps: {
     }
   });
 
-  router.get("/api/matches/:id/innings-summary", async (req, res, next) => {
+  router.get("/api/matches/:id/innings-summary", ...middlewares, async (req, res, next) => {
     try {
       const matchId = parseMatchId(req.params["id"]);
       const parsedQuery = inningsSummaryQuerySchema.safeParse({

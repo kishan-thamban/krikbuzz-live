@@ -95,6 +95,8 @@ export interface CommentaryWorkerOptions {
    * sequence before flushing in ascending order (default: 15_000ms).
    */
   orderStallTimeoutMs?: number;
+  /** Maximum time (ms) to wait for a batch commentary DB flush before timing out (default: 15_000ms). */
+  persistTimeoutMs?: number;
   /** Optional idle guard; when returning false, ticks are skipped and Live pool pauses cleanly. */
   shouldPoll?: () => boolean;
   onCommentarySaved?: (result: SaveCommentaryResult) => void;
@@ -215,6 +217,7 @@ export class CommentaryWorker {
   private readonly maxOrderedBufferSize: number;
   private readonly maxOrderWaitFailures: number;
   private readonly orderStallTimeoutMs: number;
+  private readonly persistTimeoutMs: number;
   private readonly maxRetryAfterMs = 60 * 60 * 1000;
   private readonly shouldPoll?: () => boolean;
   private readonly onCommentarySaved?: (result: SaveCommentaryResult) => void;
@@ -294,6 +297,7 @@ export class CommentaryWorker {
     );
     this.maxOrderWaitFailures = Math.max(1, options.maxOrderWaitFailures ?? 2);
     this.orderStallTimeoutMs = Math.max(1, options.orderStallTimeoutMs ?? 15_000);
+    this.persistTimeoutMs = Math.max(100, options.persistTimeoutMs ?? 15_000);
     this.shouldPoll = options.shouldPoll;
     this.onCommentarySaved = options.onCommentarySaved;
     this.onError = options.onError;
@@ -331,7 +335,9 @@ export class CommentaryWorker {
       return;
     }
     const matchKey = `${ball.matchId}:${ball.cycle}`;
-    if (this.orderedBuffers.get(matchKey)?.has(ball.seq)) return;
+    const existingBuf = this.orderedBuffers.get(matchKey);
+    if (existingBuf?.has(ball.seq)) return;
+    if (existingBuf && existingBuf.size >= this.maxOrderedBufferSize) return;
 
     const cached = this.matchContextCache.get(ball.matchId);
     if (!cached || nowMs - cached.fetchedAtMs >= CONTEXT_CACHE_TTL_MS) return;
@@ -662,11 +668,21 @@ export class CommentaryWorker {
       this.flushingBallIds.add(entry.ball.id);
     }
     const persistStartMs = Date.now();
+    let persistTimer: NodeJS.Timeout | undefined;
     try {
-      const savedRows = await saveBallCommentaries(
-        this.prisma,
-        batch.map((entry) => ({ ballId: entry.ball.id, commentary: entry.text })),
-      );
+      const savedRows = await Promise.race([
+        saveBallCommentaries(
+          this.prisma,
+          batch.map((entry) => ({ ballId: entry.ball.id, commentary: entry.text })),
+        ),
+        new Promise<never>((_, reject) => {
+          persistTimer = setTimeout(() => {
+            reject(
+              new Error(`Commentary persistence timed out after ${this.persistTimeoutMs}ms`),
+            );
+          }, this.persistTimeoutMs);
+        }),
+      ]);
       const persistElapsedMs = Math.max(0, Date.now() - persistStartMs);
       pushSample(this.persistSamples, persistElapsedMs);
 
@@ -714,6 +730,9 @@ export class CommentaryWorker {
         }
       }
     } finally {
+      if (persistTimer) {
+        clearTimeout(persistTimer);
+      }
       for (const entry of batch) {
         this.flushingBallIds.delete(entry.ball.id);
       }

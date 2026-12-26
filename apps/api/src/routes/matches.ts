@@ -15,10 +15,15 @@ import {
   type DeliveryDraft,
   type SimulateRequest,
 } from "@krikbuzz/shared";
+import type { Redis } from "ioredis";
 import { AppError } from "../lib/errors.js";
 import type { JwtHelpers } from "../lib/jwt.js";
 import { createAuthMiddleware } from "../middleware/auth.js";
+import { consumeRateLimit } from "../middleware/rateLimit.js";
 import { validateBody } from "../middleware/validate.js";
+
+const SIMULATE_RATE_LIMIT = 60;
+const SIMULATE_RATE_WINDOW_SECONDS = 60;
 
 function parseMatchId(raw: unknown): string {
   const parsed = matchIdParamSchema.safeParse({ id: raw });
@@ -46,6 +51,7 @@ function hasExplicitDraft(body: SimulateRequest): boolean {
 export function createMatchesRouter(deps: {
   prisma: PrismaClient;
   jwt: JwtHelpers;
+  redis?: Redis;
   webPushEnabled?: boolean;
 }): ExpressRouter {
   const router = Router();
@@ -128,6 +134,23 @@ export function createMatchesRouter(deps: {
     validateBody(simulateRequestSchema),
     async (req, res, next) => {
       try {
+        if (deps.redis) {
+          const adminId = req.user?.id ?? "unknown";
+          const rateLimit = await consumeRateLimit(
+            deps.redis,
+            `rl:simulate:user:${adminId}`,
+            SIMULATE_RATE_LIMIT,
+            SIMULATE_RATE_WINDOW_SECONDS,
+          );
+          if (!rateLimit.allowed) {
+            res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
+            res.status(429).json({
+              error: "Simulation rate limit exceeded. Please try again shortly.",
+            });
+            return;
+          }
+        }
+
         const matchId = parseMatchId(req.params["id"]);
         const body = req.body as SimulateRequest;
         const autoLoop = body?.autoLoop ?? matchId === "demo";

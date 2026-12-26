@@ -16,14 +16,16 @@ This guide documents the zero-cost deployment architecture across Vercel Hobby, 
 
 - **Frontend:** https://krikbuzz-live-snowy-seven.vercel.app/
 - **API / WebSocket:** https://krikbuzz-api-w4bw.onrender.com (`wss://krikbuzz-api-w4bw.onrender.com/ws`)
-- **Latest verified `GET /api/capabilities` & `/api/push/config` (2026-12-26T08:46Z):**
+- **Latest verified `GET /api/capabilities` & `/api/push/config` (2026-12-26T10:36Z):**
   ```json
-  { "chatModeration": false, "askMatch": true, "commentary": true, "wicketPush": false }
+  { "chatModeration": true, "askMatch": true, "commentary": true, "wicketPush": true }
   ```
-  - **Every-ball AI commentary (`commentary: true`):** **Verified live in production** via Gemini Live 3-session pool (`worker.commentary` active; `seq=9993..10000` live WS replay & commentary verified, `commentaryPerMin: 20` vs `20`, `backlogLagSeqs: 1`, `lateTranscriptionChunks: 0`, `failedOutboxCount: 0`).
-  - **Ask the Match (`askMatch: true`):** **Verified live in production** via Gemini 3.1 Flash Lite (`POST /api/matches/demo/ask` returned grounded `200` answer `"India is currently at 29/5 after 2.5 overs. Suryakumar Yadav is on strike."`).
-  - **Chat moderation (`chatModeration: false`):** **Pending manual Render dashboard update** (dashboard required sign-in during automation). Set `MODERATION_PROVIDER=llm` in Render to activate using the existing `LLM_*` credentials, then verify `chatModeration: true`, benign `201`, and abusive `422`. Until then, `POST /api/matches/:id/chat` fails closed with HTTP `503`.
-  - **Wicket Web Push (`wicketPush: false`):** **Pending manual Render dashboard update** (optional). `/api/push/config` returns `{"enabled":false,"publicKey":null}`. To enable, generate keys privately (`npx web-push generate-vapid-keys`), set `WEB_PUSH_ENABLED=true`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (`mailto:` or `https://`) in Render, redeploy, and verify `/api/push/config` reports `enabled: true`. Never expose `VAPID_PRIVATE_KEY`.
+  - **Every-ball AI commentary (`commentary: true`):** Enabled via Gemini Live 3-session pool. *(A live persistence-hang deadlock observed at `seq=12058` prompted adding `persistTimeoutMs = 15_000ms` and `maxOrderedBufferSize` enforcement in `tryFastDispatchBall()`; re-verify after redeploying this commit.)*
+  - **Ask the Match (`askMatch: true`):** **Verified live in production** via Gemini 3.1 Flash Lite (`POST /api/matches/demo/ask` returned grounded `200`).
+  - **Chat moderation (`chatModeration: true`):** **Enabled in production** (`GET /api/matches/demo/chat` returns `1` persisted approved message).
+  - **Wicket Web Push (`wicketPush: true`):** **Enabled in production** (`/api/push/config` returns `enabled: true` with a valid 87-char P-256 public key).
+  - **Persistent AI innings summaries (`f54a3da`):** **Verified live in production** (`GET /api/matches/demo/innings-history` returned `activeCycle: 54`, `cycle 53 inn 1: completed_with_summary`; `GET .../innings-summary?innings=1&cycle=53` returned `status: "ready"`, `source: "ai"`, `persisted: true`, `hasHeadline: true`, `hasScorecard: true`).
+  - **Security headers & edge probes:** Helmet headers (`CSP`, `COOP`, `CORP`, `Referrer-Policy`, `HSTS`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`) verified live; unauth `POST /simulate` → `401`, unknown match → `404`, negative `?since=-5` → `400`.
 
 ---
 
