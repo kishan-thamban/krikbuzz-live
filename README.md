@@ -64,16 +64,18 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), [docs/API.md](./docs/API.md)
 - `pnpm` `10.x`
 - Docker Desktop (for local PostgreSQL 17 + Redis 7 via `docker-compose.yml`), or local PostgreSQL and Redis instances
 
-### 1. Install dependencies and start local services
+### 1. Clone, install dependencies, and start local services
 
 ```powershell
+git clone https://github.com/kishan-thamban/krikbuzz-live.git
+Set-Location krikbuzz-live
 pnpm install --frozen-lockfile
 docker compose up -d
 ```
 
 This starts `krikbuzz-postgres` (`localhost:5432`, database `krikbuzz`) and `krikbuzz-redis` (`localhost:6379`).
 
-### 2. Configure environment files (`.env.example`)
+### 2. Configure environment files ([`.env.example`](./.env.example))
 
 Copy `.env.example` to `apps/api/.env` (Git-ignored; never commit real secrets):
 
@@ -143,11 +145,20 @@ pnpm dev:web      # Vite frontend on http://localhost:5173
 
 ## Test Accounts & Credentials Policy
 
-**No hardcoded passwords or production credentials are published in this repository.**
+**Demo / Test Account (non-administrator, `FAN` role):**
+
+| Field | Value |
+|---|---|
+| **Email** | `tester@krikbuzz.com` |
+| **Password** | `tester@krik` |
+| **Role** | `FAN` (not an admin account) |
+
+> **Provisioning note:** Verified against [`apps/api/src/scripts/seed.ts`](./apps/api/src/scripts/seed.ts) — this account is **not** hardcoded or automatically created by the seed script. To use it locally (or in any environment where it does not already exist), either register it via the UI / `POST /api/auth/signup` (password length `11` satisfies the `>= 8` requirement), or set `SEED_FAN_EMAIL=tester@krikbuzz.com` and `SEED_FAN_PASSWORD=tester@krik` before running `pnpm --filter @krikbuzz/api seed`. It has **not** been tested live by this documentation update.
+
+**No hardcoded passwords or admin credentials are published in this repository.**
 
 - **Fan account:** Create locally or via the UI using `POST /api/auth/signup` with `{ "email", "password", "name" }`. Signup always assigns role `"fan"` server-side (client-supplied roles are stripped).
 - **Admin account:** `apps/api/src/scripts/seed.ts` creates an `"admin"` user only when both `SEED_ADMIN_EMAIL` and `SEED_ADMIN_PASSWORD` (and optional `SEED_ADMIN_NAME`, default `"Match Admin"`) are supplied via local environment variables at seed time. Re-running the seed preserves existing admin credentials and refuses to silently promote an existing `FAN` account to `ADMIN`.
-- **Optional seeded fan:** Similarly supported via `SEED_FAN_EMAIL`, `SEED_FAN_PASSWORD`, and optional `SEED_FAN_NAME` (default `"Demo Fan"`).
 
 ---
 
@@ -226,6 +237,8 @@ node scripts/loadtest-50-ws.mjs
 | **Ask the Match** | Google Gemini 3.1 Flash Lite — `gemini-3.1-flash-lite` (OpenAI-compatible endpoint via `LlmClient`) | Pre-calculated `buildAskMatchContext` JSON (innings scores, batting/bowling figures, top scorer, top wicket-taker, last 10 deliveries, explicit `unavailableData` list) + escaped `<question>` | Plain-text grounded answer; refuses unsupported questions. Never receives full history or PII | Shared Redis Lua quota (`LLM_RPM_LIMIT=12`, `LLM_DAILY_LIMIT=450`, `ASK_DAILY_LIMIT=200`) + per-IP `10/60s`. Fails closed (`429`/`503`). **Enabled in production** (`askMatch: true`) |
 | **Chat moderation** | Google Gemini 3.1 Flash Lite — `gemini-3.1-flash-lite` (same `LlmClient`) | Escaped `<message>` text only (after deterministic empty/control-char pre-check) | Strict JSON `{"allowed": boolean, "reason"?: string}` validated with Zod. Blocks with HTTP `422` (never persisted/broadcast) | Shares `LLM_RPM_LIMIT=12` & `LLM_DAILY_LIMIT=450`. Fails closed (`503`) on timeout/error/malformed JSON/Redis outage. **Enabled in production** (`chatModeration: true`) |
 | **Innings summary archive (G2)** | Google Gemini 3.1 Flash Lite — `gemini-3.1-flash-lite` (same `LlmClient`) | Strictly derived `buildInningsSummaryContext` JSON (totals, batting/bowling figures, real partnerships, phases, turning points) | Strict JSON (`headline`, `overview`, `batting`, `bowling`, `turningPoints`) validated with Zod; persisted in PostgreSQL `InningsSummary` + 24h Redis cache with singleflight lock | Shares `LLM_RPM_LIMIT=12` & `LLM_DAILY_LIMIT=450`; on-demand for completed innings (including older cycles after rollover); falls back cleanly to deterministic 3-highlight strip without overwriting saved AI summaries |
+
+*Configuration & usage note:* Text AI features (Ask Match, chat moderation, innings summaries) read the model dynamically from `LLM_MODEL` (configured in the environment; no hardcoded text model default in source code). Commentary reads `COMMENTARY_LIVE_MODEL` (code default: `models/gemini-2.5-flash-native-audio-latest`). Token usage totals, API request counts, and billing costs are not recorded in this repository.
 
 ---
 

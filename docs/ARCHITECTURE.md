@@ -40,6 +40,8 @@ flowchart TB
         GText["Gemini 3.1 Flash Lite\n(OpenAI-compat /chat/completions)"]
     end
 
+    PushSvc["Browser Push Services\n(Standard VAPID Web Push)"]
+
     PWA <-->|"HTTPS REST"| API
     PWA <-->|"WSS /ws"| WS
     API <--> PG
@@ -56,7 +58,9 @@ flowchart TB
     Comm <--> Pool
     Pool <-->|"BidiGenerateContent WSS"| GLive
     Comm -->|"nudge()"| Relay
-    Push <--> PG
+    Push <-->|"claim WICKET_PUSH + PushDelivery leases"| PG
+    Push -->|"sendNotification (TTL 300s)"| PushSvc
+    PushSvc -->|"push event (SW notificationclick)"| PWA
 ```
 
 ## 3. Core Reliability Mechanisms
@@ -106,15 +110,31 @@ Match 1──* InningsSummary
 Match 1──* OutboxEvent
 ```
 
+| Model | Key Relationships | Purpose |
+|---|---|---|
+| `User` | Has many `Prediction`, `ChatMessage`, `PushSubscription` | Authenticated accounts with Argon2id `passwordHash`, `role` (`FAN`/`ADMIN`), and `tokenVersion` for JWT revocation |
+| `Match` | Has many `Ball`, `Prediction`, `ChatMessage`, `OutboxEvent`, `PushSubscription`, `InningsSummary` | Match metadata, `oversLimit`, monotonic `nextSeq`, and active looping `cycle` (row-locked on writes) |
+| `Ball` | Belongs to `Match` | Immutable delivery ledger keyed by `(matchId, seq)` storing runs, full extras breakdown, wicket/dismissal fields, and optional `commentary` |
+| `Prediction` | Belongs to `User`, `Match` | One over-run bucket prediction per `(userId, matchId, cycle, innings, over)` with deterministic settlement fields |
+| `ChatMessage` | Belongs to `User`, `Match` | Persisted fan chat messages with moderation status (`APPROVED`/`BLOCKED`) and optional reason |
+| `OutboxEvent` | Belongs to `Match` | Transactional event log backing lease-fenced Redis Pub/Sub delivery, retries, and admin requeue |
+| `PushSubscription` | Belongs to `User`, `Match`; has many `PushDelivery` | User-owned Web Push endpoints per match (capped at 5 per user per match) |
+| `PushDelivery` | Belongs to `PushSubscription` | Per-subscription wicket delivery lease/dedupe record keyed by `(matchId, seq, subscriptionId)` |
+| `InningsSummary` | Belongs to `Match` | Permanent archive of AI-generated innings recaps keyed by `(matchId, cycle, innings)`; survives Redis expiry and optional `Ball` retention pruning |
+
 See [docs/DATABASE.md](./DATABASE.md) for every index, unique constraint, SQL `CHECK` constraint, and migration.
 
 ## 5. Key Engineering Trade-offs
 
 | Decision | Benefit | Trade-off |
 |---|---|---|
-| Single Render Free process (`EMBED_WORKER=true`) | Keeps total infrastructure at `$0/month` | Shares 512 MB RAM and 15-min idle sleep between API, WS, and worker |
-| `SIMULATOR_IDLE_PAUSE_MS=300000` | Lets Neon scale to zero; keeps Upstash well under 500k commands/mo | Pauses `demo` after 5 min with no viewers (partial vs literal always-live spec) |
-| Asynchronous Gemini Live commentary (3 sessions, audio discarded) | Genuine every-ball AI text commentary at `~3.1s` end-to-end without blocking ball commits | Slightly higher complexity (rotation, draining state, grounding validation) |
+| PostgreSQL as persistent source of truth | Survives restarts, Redis flushes, and outages; atomic `FOR UPDATE` row locking prevents seq gaps and double predictions | Higher write latency than in-memory state (mitigated by atomic CTEs and batched reads) |
+| Redis for realtime coordination, caching & pub/sub | Low-latency fan-out, atomic Lua rate limits/quotas, leader locks, and 24h innings summary cache | Upstash Free caps at 500k commands/month; Redis outages fail closed (`503`) on rate limits/quotas |
+| WebSocket replay using monotonic `seq` numbers | Zero-gap catch-up after disconnects via subscribe-first PostgreSQL replay and deduplication | Clients must track `lastSentSeq`; replay buffer is bounded (`500` events, `1 MiB` backpressure) |
+| Background worker package (`apps/worker`) with `EMBED_WORKER=true` mode | Keeps scoring/outbox/AI cleanly decoupled in code while running in one `$0/month` Render Free container | Embedded mode shares 512 MB RAM and 15-min idle sleep across API, WS, and worker |
+| Single-instance production vs multi-instance design | Zero paid scaling infrastructure; Redis Pub/Sub code already supports 2+ instances (tested locally) | Production runs 1 instance only — no horizontal redundancy or live multi-instance failover |
+| `SIMULATOR_IDLE_PAUSE_MS=300000` | Lets Neon scale to zero; keeps Upstash well under 500k commands/mo | Pauses `demo` after 5 min with no viewers (partial vs literal always-live spec); UptimeRobot `/api/health` keeps Render warm but does not prevent idle pause |
+| Asynchronous Gemini Live commentary (3 sessions, audio discarded) | Genuine every-ball AI text commentary at `~3.1s` end-to-end without blocking ball commits | Higher complexity (rotation, draining state, grounding validation, `persistTimeoutMs` guard) |
 | Shared Redis Lua LLM quota (`12 RPM`, `450 RPD`, `200 Ask RPD`) | Protects Gemini 3.1 Flash Lite free tier from exhaustion & surprise bills | Rejects excess traffic with `429`/`503` instead of falling back to paid APIs |
 | Fail-closed chat moderation | Guarantees unmoderated/abusive text is never persisted or broadcast | Chat sending returns `503` when `MODERATION_PROVIDER=unconfigured` (default); live prod reports `chatModeration: true` |
-| On-demand persistent AI innings summary archive (G2) | Permanent PostgreSQL `InningsSummary` archive + 24h Redis cache + singleflight lock avoids wasting 500 RPD quota on unwatched looping demo innings | First view of an uncached completed innings makes one Gemini call; falls back to deterministic 3-highlight strip on outage/quota |
+| Persistent `InningsSummary` archive + 24h Redis cache (G2) | Permanent historical recaps even after Redis expiry or cycle rollover; singleflight + on-demand generation avoids wasting 500 RPD quota on unwatched looping innings | First view of an uncached completed innings makes one Gemini call; falls back to deterministic 3-highlight strip on outage/quota |
