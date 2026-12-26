@@ -30,17 +30,17 @@ flowchart LR
     Worker["Embedded Worker (Simulator, OutboxRelay, CommentaryWorker, Settlement, Optional Push)"]
     PG[("PostgreSQL 17 (Neon Free)")]
     Redis[("Redis 7 / Upstash Free (Pub/Sub, Locks, Rate Limits, Quotas)")]
-    GemLive["Gemini Live API (models/gemini-2.5-flash-native-audio-latest)"]
-    GemText["Gemini 3.1 Flash Lite (OpenAI-compat API)"]
+    GemLive["Gemini Live API - models/gemini-2.5-flash-native-audio-latest"]
+    GemText["Gemini 3.1 Flash Lite - OpenAI-compat API"]
 
-    Web <-->|REST + HTTPS| API
-    Web <-->|WSS /ws?matchId&since| API
+    Web <-->|"REST + HTTPS"| API
+    Web <-->|"WSS /ws?matchId&since"| API
     API <--> PG
     API <--> Redis
     Worker <--> PG
     Worker <--> Redis
-    Worker <-->|BidiGenerateContent WS (3 sessions)| GemLive
-    API <-->|Ask Match + Moderation (when enabled)| GemText
+    Worker <-->|"BidiGenerateContent WS, 3 sessions"| GemLive
+    API <-->|"Ask Match + Moderation, when enabled"| GemText
 ```
 
 | Layer | Technology |
