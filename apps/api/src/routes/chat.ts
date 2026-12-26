@@ -29,6 +29,19 @@ import {
 const CHAT_RATE_LIMIT = 5;
 const CHAT_RATE_WINDOW_SECONDS = 10;
 
+function getSafeErrorInfo(err: unknown): { errorName: string; errorCode?: string } {
+  if (err instanceof Error) {
+    const rawCode = (err as { code?: unknown }).code;
+    const errorCode =
+      typeof rawCode === "string" && /^[A-Z0-9_]{1,40}$/i.test(rawCode)
+        ? rawCode
+        : undefined;
+    const errorName = /^[A-Za-z0-9_]{1,64}$/.test(err.name) ? err.name : "Error";
+    return errorCode ? { errorName, errorCode } : { errorName };
+  }
+  return { errorName: "UnknownError" };
+}
+
 function parseMatchId(raw: unknown): string {
   const parsed = matchIdParamSchema.safeParse({ id: raw });
   if (!parsed.success) {
@@ -181,6 +194,16 @@ export function createChatRouter(deps: {
         }
 
         if (decision.status === "unavailable") {
+          if (
+            typeof decision.retryAfterSeconds === "number" &&
+            Number.isFinite(decision.retryAfterSeconds) &&
+            decision.retryAfterSeconds > 0
+          ) {
+            res.setHeader(
+              "Retry-After",
+              String(Math.ceil(decision.retryAfterSeconds)),
+            );
+          }
           next(
             new AppError(
               503,
@@ -215,7 +238,7 @@ export function createChatRouter(deps: {
               matchId,
               messageId: created.message.id,
               outboxId: created.outboxEventId,
-              error: err instanceof Error ? err.message : String(err),
+              ...getSafeErrorInfo(err),
             }),
           );
         }

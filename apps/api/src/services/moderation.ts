@@ -1,11 +1,13 @@
 import { z } from "zod";
-import type { LlmClient } from "@krikbuzz/shared";
+import { LlmProviderError, type LlmClient } from "@krikbuzz/shared";
 import type { AppEnv } from "../lib/env.js";
+
+const MAX_MODERATION_RETRY_AFTER_SECONDS = 3600;
 
 export type ModerationDecision =
   | { status: "allowed" }
   | { status: "blocked"; reason: string }
-  | { status: "unavailable"; reason: string };
+  | { status: "unavailable"; reason: string; retryAfterSeconds?: number };
 
 /**
  * Vendor-agnostic chat moderation abstraction.
@@ -105,7 +107,23 @@ export class LlmModerationProvider implements ModerationProvider {
         status: "blocked",
         reason: validated.data.reason || "Message violates chat moderation policy",
       };
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof LlmProviderError &&
+        err.statusCode === 429 &&
+        typeof err.retryAfterSeconds === "number" &&
+        Number.isFinite(err.retryAfterSeconds) &&
+        err.retryAfterSeconds >= 0
+      ) {
+        return {
+          status: "unavailable",
+          reason: "Moderation provider rate limited",
+          retryAfterSeconds: Math.min(
+            MAX_MODERATION_RETRY_AFTER_SECONDS,
+            Math.max(1, Math.ceil(err.retryAfterSeconds)),
+          ),
+        };
+      }
       return {
         status: "unavailable",
         reason: "Moderation provider unavailable",

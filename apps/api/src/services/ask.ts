@@ -3,8 +3,10 @@ import {
   type AskMatchContext,
   type PrismaClient,
 } from "@krikbuzz/db";
-import type { LlmClient } from "@krikbuzz/shared";
+import { LlmProviderError, type LlmClient } from "@krikbuzz/shared";
 import type { LlmQuotaResult, LlmQuotaScope } from "../middleware/llmQuota.js";
+
+const MAX_ASK_RETRY_AFTER_SECONDS = 3600;
 
 const ASK_SYSTEM_PROMPT = [
   "You are Krikbuzz Live's grounded cricket match assistant.",
@@ -106,7 +108,22 @@ export class AskMatchService {
         return { outcome: "unavailable" };
       }
       return { outcome: "answered", answer };
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof LlmProviderError &&
+        err.statusCode === 429 &&
+        typeof err.retryAfterSeconds === "number" &&
+        Number.isFinite(err.retryAfterSeconds) &&
+        err.retryAfterSeconds >= 0
+      ) {
+        return {
+          outcome: "unavailable",
+          retryAfterSeconds: Math.min(
+            MAX_ASK_RETRY_AFTER_SECONDS,
+            Math.max(1, Math.ceil(err.retryAfterSeconds)),
+          ),
+        };
+      }
       return { outcome: "unavailable" };
     }
   }

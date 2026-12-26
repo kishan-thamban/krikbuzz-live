@@ -1,5 +1,5 @@
 import http, { type Server as HttpServer } from "node:http";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import {
   appendNextBall,
@@ -401,7 +401,11 @@ describe("moderated realtime fan chat", () => {
       get(target, prop) {
         if (prop === "publish") {
           return async () => {
-            throw new Error("Simulated fast-path publish failure");
+            const err = new Error(
+              "Connection failed: rediss://user:super-secret@internal:6379",
+            ) as Error & { code?: string };
+            err.code = "ECONNRESET";
+            throw err;
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -454,10 +458,33 @@ describe("moderated realtime fan chat", () => {
     }
 
     // Post chat whose fast-path Redis publish fails -> remains PENDING in OutboxEvent
-    const chatRes = await request(flakyChatApp)
-      .post("/api/matches/demo/chat")
-      .set("Authorization", `Bearer ${fanToken}`)
-      .send({ text: "Outbox fallback works!" });
+    // and logs only sanitized diagnostic fields (no raw error message / credentials / chat text).
+    const logSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let chatRes;
+    try {
+      chatRes = await request(flakyChatApp)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: "Outbox fallback works!" });
+    } finally {
+      const warningLog = logSpy.mock.calls
+        .map((call) => String(call[0]))
+        .find((line) => line.includes("chat_fast_publish_failed"));
+      logSpy.mockRestore();
+      expect(warningLog).toBeDefined();
+      const parsedLog = JSON.parse(warningLog!);
+      expect(parsedLog).toMatchObject({
+        level: "warn",
+        event: "chat_fast_publish_failed",
+        matchId: "demo",
+        errorName: "Error",
+        errorCode: "ECONNRESET",
+      });
+      expect("error" in parsedLog).toBe(false);
+      expect(warningLog!).not.toContain("super-secret");
+      expect(warningLog!).not.toContain("rediss://");
+      expect(warningLog!).not.toContain("Outbox fallback works!");
+    }
     expect(chatRes.status).toBe(201);
 
     const demoClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=4`);
@@ -570,5 +597,129 @@ describe("moderated realtime fan chat", () => {
       "Msg 2",
       "Msg 3",
     ]);
+  });
+
+  it("isolates chat rate limits per user and resets after the 10-second TTL expires", async () => {
+    const app = createApp({ ...ctx, moderationProvider: allowModeration });
+    const jwtHelpers = createJwtHelpers(ctx.env);
+    const fanB = await ctx.prisma.user.create({
+      data: {
+        email: "fanb@chat.local",
+        name: "Meera",
+        passwordHash: await hashPassword("Password123!"),
+        role: UserRole.FAN,
+      },
+    });
+    const fanBToken = jwtHelpers.signAccessToken({
+      sub: fanB.id,
+      role: "fan",
+      tokenVersion: 0,
+    });
+
+    // Exhaust Fan A's 5-message limit -> 6th rejected with 429 + Retry-After
+    for (let i = 1; i <= 5; i++) {
+      const res = await request(app)
+        .post("/api/matches/demo/chat")
+        .set("Authorization", `Bearer ${fanToken}`)
+        .send({ text: `Fan A msg ${i}` });
+      expect(res.status).toBe(201);
+    }
+    const blockedA = await request(app)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Fan A msg 6" });
+    expect(blockedA.status).toBe(429);
+    expect(Number(blockedA.headers["retry-after"])).toBeGreaterThan(0);
+    expect(Number(blockedA.headers["retry-after"])).toBeLessThanOrEqual(10);
+
+    // Fan B is unaffected (limit is strictly per-user, not global)
+    const allowedB = await request(app)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanBToken}`)
+      .send({ text: "Fan B msg 1" });
+    expect(allowedB.status).toBe(201);
+    expect(await ctx.prisma.chatMessage.count()).toBe(6);
+
+    // Verify configured 10s Redis TTL, then fast-forward expiry deterministically via PEXPIRE
+    const rlKey = `rl:chat:user:${fanId}`;
+    const ttlSeconds = await ctx.redis.ttl(rlKey);
+    expect(ttlSeconds).toBeGreaterThan(0);
+    expect(ttlSeconds).toBeLessThanOrEqual(10);
+    await ctx.redis.pexpire(rlKey, 80);
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Fan A can submit again once the window expires
+    const afterResetA = await request(app)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Fan A after reset" });
+    expect(afterResetA.status).toBe(201);
+    expect(await ctx.prisma.chatMessage.count()).toBe(7);
+  });
+
+  it("ignores client-supplied userId, userName, and role fields in chat submissions", async () => {
+    const redisSub = createRedisClient(ctx.env.redisUrl);
+    const server: HttpServer = http.createServer(
+      createApp({ ...ctx, moderationProvider: allowModeration }),
+    );
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const port = (server.address() as { port: number }).port;
+    const hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub,
+      heartbeatIntervalMs: 0,
+    });
+    cleanups.push(async () => {
+      await hub.close();
+      await new Promise<void>((res) => server.close(() => res()));
+      await redisSub.quit();
+    });
+
+    const otherUser = await ctx.prisma.user.create({
+      data: {
+        email: "victim@chat.local",
+        name: "Victim User",
+        passwordHash: await hashPassword("Password123!"),
+        role: UserRole.ADMIN,
+      },
+    });
+
+    const wsClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const res = await request(server)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({
+        text: "Real fan message",
+        userId: otherUser.id,
+        userName: "Spoofed Admin",
+        role: "admin",
+      });
+    expect(res.status).toBe(201);
+    expect(res.body.message).toMatchObject({
+      matchId: "demo",
+      userId: fanId,
+      userName: "Rohan",
+      text: "Real fan message",
+    });
+    expect("role" in res.body.message).toBe(false);
+
+    const stored = await ctx.prisma.chatMessage.findUnique({
+      where: { id: res.body.message.id },
+    });
+    expect(stored?.userId).toBe(fanId);
+
+    const [wsMsg] = await wsClient.waitForCount(1);
+    expect(wsMsg).toMatchObject({
+      type: "chat",
+      matchId: "demo",
+      userId: fanId,
+      userName: "Rohan",
+      text: "Real fan message",
+    });
+
+    wsClient.ws.close();
   });
 });

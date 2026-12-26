@@ -61,6 +61,16 @@ export function createAskRouter(deps: {
         }
 
         if (result.outcome === "unavailable" || !result.answer) {
+          if (
+            typeof result.retryAfterSeconds === "number" &&
+            Number.isFinite(result.retryAfterSeconds) &&
+            result.retryAfterSeconds > 0
+          ) {
+            res.setHeader(
+              "Retry-After",
+              String(Math.ceil(result.retryAfterSeconds)),
+            );
+          }
           next(
             new AppError(
               503,

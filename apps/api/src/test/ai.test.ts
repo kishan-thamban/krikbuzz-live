@@ -724,4 +724,163 @@ describe("Phase 5 AI: LLM moderation, Ask the Match, and commentary WS delivery"
     expect(JSON.stringify(chatClosed.body)).not.toContain("secret");
     expect(llmCalls).toBe(0);
   });
+
+  it("propagates upstream LLM HTTP 429 Retry-After as fail-closed 503 on chat without persisting or broadcasting", async () => {
+    const redisSub = createRedisClient(ctx.env.redisUrl);
+    const rateLimitedLlm = makeFakeLlm(async () => {
+      throw new LlmProviderError(
+        "Upstream rate limit body sk-secret-never-leak",
+        "HTTP_ERROR",
+        429,
+        17,
+      );
+    });
+    const server: HttpServer = http.createServer(
+      createApp({
+        ...ctx,
+        llmClient: rateLimitedLlm,
+        moderationProvider: new LlmModerationProvider(rateLimitedLlm, 2000),
+      }),
+    );
+    await new Promise<void>((res) => server.listen(0, "127.0.0.1", res));
+    const port = (server.address() as { port: number }).port;
+    const hub = new MatchWebSocketHub({
+      server,
+      prisma: ctx.prisma,
+      redisSub,
+      heartbeatIntervalMs: 0,
+    });
+    cleanups.push(async () => {
+      await hub.close();
+      await new Promise<void>((res) => server.close(() => res()));
+      await redisSub.quit();
+    });
+
+    const wsClient = await openWs(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const res429 = await request(server)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Great bowling!" });
+    expect(res429.status).toBe(503);
+    expect(res429.headers["retry-after"]).toBe("17");
+    expect(JSON.stringify(res429.body)).not.toContain("sk-secret-never-leak");
+    expect(JSON.stringify(res429.body)).not.toContain("Upstream rate limit");
+
+    // Non-429 provider error (HTTP 502) keeps returning 503 without Retry-After
+    const err502Llm = makeFakeLlm(async () => {
+      throw new LlmProviderError("Bad gateway", "HTTP_ERROR", 502);
+    });
+    const app502 = createApp({
+      ...ctx,
+      llmClient: err502Llm,
+      moderationProvider: new LlmModerationProvider(err502Llm, 2000),
+    });
+    const res502 = await request(app502)
+      .post("/api/matches/demo/chat")
+      .set("Authorization", `Bearer ${fanToken}`)
+      .send({ text: "Great bowling!" });
+    expect(res502.status).toBe(503);
+    expect(res502.headers["retry-after"]).toBeUndefined();
+
+    // Nothing persisted, nothing queued, nothing broadcast
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await ctx.prisma.chatMessage.count()).toBe(0);
+    expect(await ctx.prisma.outboxEvent.count()).toBe(0);
+    expect(wsClient.messages).toHaveLength(0);
+    wsClient.ws.close();
+  });
+
+  it("propagates bounded upstream HTTP 429 Retry-After as fail-closed 503 on Ask Match without leaking details", async () => {
+    // 1) Valid Retry-After: 17 on upstream 429 -> 503 + Retry-After: 17, 1 provider call (no retry), no secret leak
+    let calls = 0;
+    const quotaCtx = createTestContext({
+      ASK_RATE_LIMIT: "50",
+      ASK_RATE_WINDOW_SEC: "60",
+      ASK_DAILY_LIMIT: "2",
+      LLM_RPM_LIMIT: "50",
+      LLM_DAILY_LIMIT: "50",
+    });
+    cleanups.push(async () => quotaCtx.cleanup());
+
+    const makeAskApp = (factory: () => Promise<string>) =>
+      createApp({
+        ...quotaCtx,
+        llmClient: makeFakeLlm(async () => {
+          calls += 1;
+          return factory();
+        }),
+      });
+
+    const app17 = makeAskApp(async () => {
+      throw new LlmProviderError(
+        "Upstream body sk-ask-secret-never-leak",
+        "HTTP_ERROR",
+        429,
+        17,
+      );
+    });
+    const res17 = await request(app17)
+      .post("/api/matches/demo/ask")
+      .send({ question: "What is the score?" });
+    expect(res17.status).toBe(503);
+    expect(res17.headers["retry-after"]).toBe("17");
+    expect(calls).toBe(1);
+    expect(JSON.stringify(res17.body)).not.toContain("sk-ask-secret-never-leak");
+    expect(JSON.stringify(res17.body)).not.toContain("Upstream body");
+
+    // 2) Upper bound (99999 -> 3600) and consumes 2nd daily slot (quota accounting unchanged)
+    const appMax = makeAskApp(async () => {
+      throw new LlmProviderError("Rate limited", "HTTP_ERROR", 429, 99_999);
+    });
+    const resMax = await request(appMax)
+      .post("/api/matches/demo/ask")
+      .send({ question: "Who is batting?" });
+    expect(resMax.status).toBe(503);
+    expect(resMax.headers["retry-after"]).toBe("3600");
+    expect(calls).toBe(2);
+
+    // 3rd request hits the existing ASK_DAILY_LIMIT=2 -> 429 without calling LLM
+    const resQuota = await request(appMax)
+      .post("/api/matches/demo/ask")
+      .send({ question: "Current run rate?" });
+    expect(resQuota.status).toBe(429);
+    expect(calls).toBe(2);
+
+    // 3) Zero (clamped to 1), missing/invalid retry values, and non-429 (502)
+    await ctx.redis.flushdb();
+    const edgeCtx = createTestContext({
+      ASK_RATE_LIMIT: "50",
+      ASK_RATE_WINDOW_SEC: "60",
+      ASK_DAILY_LIMIT: "20",
+      LLM_RPM_LIMIT: "50",
+      LLM_DAILY_LIMIT: "20",
+    });
+    cleanups.push(async () => edgeCtx.cleanup());
+    for (const errCase of [
+      new LlmProviderError("Rate limited", "HTTP_ERROR", 429, 0),
+      new LlmProviderError("Rate limited", "HTTP_ERROR", 429, undefined),
+      new LlmProviderError("Rate limited", "HTTP_ERROR", 429, Number.NaN),
+      new LlmProviderError("Rate limited", "HTTP_ERROR", 429, -5),
+      new LlmProviderError("Bad gateway", "HTTP_ERROR", 502, 17),
+    ]) {
+      const testApp = createApp({
+        ...edgeCtx,
+        llmClient: makeFakeLlm(async () => {
+          throw errCase;
+        }),
+      });
+      const r = await request(testApp)
+        .post("/api/matches/demo/ask")
+        .send({ question: "What is the score?" });
+      expect(r.status).toBe(503);
+      if (errCase.statusCode === 429 && errCase.retryAfterSeconds === 0) {
+        expect(r.headers["retry-after"]).toBe("1");
+      } else {
+        expect(r.headers["retry-after"]).toBeUndefined();
+      }
+      expect(JSON.stringify(r.body)).not.toContain("Bad gateway");
+    }
+  });
 });
