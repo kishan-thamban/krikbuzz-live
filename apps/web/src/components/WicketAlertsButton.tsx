@@ -1,12 +1,19 @@
 import { useEffect, useState } from "react";
 import { Bell, BellOff, Loader2 } from "lucide-react";
 import { api, ApiError } from "../lib/api.ts";
-import { isPushSupported, urlBase64ToUint8Array } from "../lib/push.ts";
+import {
+  describePushError,
+  getLocalPushSubscription,
+  isPushSupported,
+  urlBase64ToUint8Array,
+  waitForActiveServiceWorker,
+} from "../lib/push.ts";
 import { useAuthStore } from "../store/authStore.ts";
 
 /**
  * Explicit user-controlled opt-in toggle for background wicket push alerts.
- * NEVER calls `Notification.requestPermission()` automatically on mount.
+ * NEVER calls `Notification.requestPermission()` or `pushManager.subscribe()`
+ * automatically on mount.
  */
 export function WicketAlertsButton({
   matchId,
@@ -22,11 +29,42 @@ export function WicketAlertsButton({
     publicKey: string | null;
   }>({ enabled: false, publicKey: null });
   const [subKey, setSubKey] = useState<string | null>(null);
+  const [hasOtherDeviceSub, setHasOtherDeviceSub] = useState(false);
   const [permission, setPermission] = useState<NotificationPermission>(() =>
     supported ? Notification.permission : "default",
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Keep Notification.permission fresh if the user updates site settings externally.
+  useEffect(() => {
+    if (!supported) return;
+    const syncPermission = () => {
+      setPermission(Notification.permission);
+    };
+    syncPermission();
+    window.addEventListener("focus", syncPermission);
+    document.addEventListener("visibilitychange", syncPermission);
+
+    let statusRef: PermissionStatus | null = null;
+    if (navigator.permissions && typeof navigator.permissions.query === "function") {
+      navigator.permissions
+        .query({ name: "notifications" })
+        .then((status) => {
+          statusRef = status;
+          status.onchange = syncPermission;
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      window.removeEventListener("focus", syncPermission);
+      document.removeEventListener("visibilitychange", syncPermission);
+      if (statusRef) {
+        statusRef.onchange = null;
+      }
+    };
+  }, [supported]);
 
   // Wait until /api/capabilities explicitly confirms wicket push is enabled
   // so disabled deployments never make an unnecessary /api/push/config call.
@@ -58,18 +96,33 @@ export function WicketAlertsButton({
   const shouldLoadSub = Boolean(supported && currentSubKey && configEnabled);
 
   useEffect(() => {
-    if (!shouldLoadSub || !currentSubKey) return;
+    if (!shouldLoadSub || !currentSubKey) {
+      return;
+    }
     let cancelled = false;
-    api
-      .getMyPushSubscriptions(matchId)
-      .then((res) => {
-        if (!cancelled) {
-          setSubKey(res.subscribed ? currentSubKey : null);
-        }
+    Promise.all([
+      api.getMyPushSubscriptions(matchId),
+      getLocalPushSubscription().catch(() => null),
+    ])
+      .then(([res, localSub]) => {
+        if (cancelled) return;
+        const serverEndpoints = res.endpoints ?? [];
+        const localEndpoint = localSub?.endpoint ?? null;
+        // Consider THIS browser subscribed only when its own endpoint is registered
+        // on the backend. If the user subscribed on another device/browser, keep the
+        // button in the "enable" state so clicking creates a subscription here.
+        const thisBrowserSubscribed = Boolean(
+          localEndpoint && serverEndpoints.includes(localEndpoint),
+        );
+        setSubKey(thisBrowserSubscribed ? currentSubKey : null);
+        setHasOtherDeviceSub(
+          !thisBrowserSubscribed && res.subscribed && serverEndpoints.length > 0,
+        );
       })
       .catch(() => {
         if (!cancelled) {
           setSubKey(null);
+          setHasOtherDeviceSub(false);
         }
       });
     return () => {
@@ -107,7 +160,7 @@ export function WicketAlertsButton({
     return (
       <span
         className="kb-badge kb-badge-warning px-2.5 py-1 text-[11px]"
-        title="Notifications are blocked in your browser settings."
+        title="Notifications are blocked in your browser settings. Allow notifications for this site and reload or refocus this tab."
       >
         <BellOff className="h-3 w-3" aria-hidden="true" />
         Alerts blocked
@@ -122,21 +175,26 @@ export function WicketAlertsButton({
       return;
     }
 
+    const currentPermission = Notification.permission;
+    setPermission(currentPermission);
+    if (!subscribed && currentPermission === "denied") {
+      setError("Notifications are blocked in your browser settings.");
+      return;
+    }
+
     setBusy(true);
     try {
-      const registration = await navigator.serviceWorker.register("/sw.js");
-      await navigator.serviceWorker.ready;
+      const registration = await waitForActiveServiceWorker();
+      if (!registration.pushManager) {
+        setError("This browser does not expose PushManager on the service worker.");
+        return;
+      }
 
       if (subscribed) {
         const existing = await registration.pushManager.getSubscription();
         if (existing) {
           await api.unsubscribeWicketPush(matchId, existing.endpoint);
           await existing.unsubscribe().catch(() => undefined);
-        } else {
-          const mine = await api.getMyPushSubscriptions(matchId);
-          for (const endpoint of mine.endpoints) {
-            await api.unsubscribeWicketPush(matchId, endpoint);
-          }
         }
         setSubKey(null);
         return;
@@ -147,8 +205,12 @@ export function WicketAlertsButton({
         return;
       }
 
-      // Request permission strictly inside this explicit user click handler.
-      const nextPermission = await Notification.requestPermission();
+      // Skip calling requestPermission() when permission is already "granted"
+      // so the browser proceeds immediately to pushManager.subscribe().
+      let nextPermission: NotificationPermission = Notification.permission;
+      if (nextPermission !== "granted") {
+        nextPermission = await Notification.requestPermission();
+      }
       setPermission(nextPermission);
       if (nextPermission !== "granted") {
         setError(
@@ -180,16 +242,27 @@ export function WicketAlertsButton({
         keys: { p256dh, auth },
       });
       setSubKey(currentSubKey);
+      setHasOtherDeviceSub(false);
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : "Could not update wicket alerts right now.",
-      );
+      if (err instanceof ApiError) {
+        setError(err.message);
+      } else if (err instanceof Error && err.message.startsWith("Service worker activation timed out")) {
+        setError(err.message);
+      } else {
+        setError(describePushError(err));
+      }
     } finally {
       setBusy(false);
     }
   }
+
+  const label = subscribed
+    ? "Wicket alerts on"
+    : !user
+      ? "Wicket alerts"
+      : hasOtherDeviceSub
+        ? "Enable on this device"
+        : "Wicket alerts";
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -198,6 +271,13 @@ export function WicketAlertsButton({
         disabled={busy}
         onClick={() => void handleToggle()}
         aria-pressed={subscribed}
+        title={
+          !user
+            ? "Log in to enable wicket notifications on this device."
+            : hasOtherDeviceSub
+              ? "Active on another device; click to subscribe this browser."
+              : undefined
+        }
         className={`kb-btn min-h-[36px] px-3 text-xs ${
           subscribed ? "kb-btn-accent" : "kb-btn-secondary"
         }`}
@@ -209,7 +289,7 @@ export function WicketAlertsButton({
         ) : (
           <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
         )}
-        {subscribed ? "Wicket alerts on" : "Wicket alerts"}
+        {label}
       </button>
       {error && (
         <span role="alert" className="text-[11px] text-[#efd08e]">
