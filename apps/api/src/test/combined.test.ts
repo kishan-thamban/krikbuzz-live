@@ -91,6 +91,61 @@ describe("combined free-tier API + worker mode", () => {
     }
   });
 
+  it("exposes worker.commentary metrics when enabled and returns explicit null when unavailable", async () => {
+    const ctx = createTestContext();
+    try {
+      const commentarySnapshot = {
+        status: "healthy",
+        queueDepth: 0,
+        oldestPendingSeq: null,
+        oldestPendingAgeMs: null,
+        newestSimulatorSeq: 42,
+        newestCommentarySeq: 42,
+        backlogLagSeqs: 0,
+        backlogTrend: "empty",
+        commentaryPerMin: 20.5,
+        simulatorPerMin: 20.0,
+      };
+      const withMetrics: HealthWorkerStatus = {
+        running: true,
+        paused: false,
+        isSimulatorLeader: true,
+        commentaryEnabled: true,
+        lastError: null,
+        lastBallSeq: 42,
+        startedAt: "2026-12-26T06:00:00.000Z",
+        commentary: commentarySnapshot,
+      };
+      const appWithMetrics = createApp({
+        ...ctx,
+        getWorkerStatus: () => withMetrics,
+      });
+      const resWith = await request(appWithMetrics).get("/api/health/details");
+      expect(resWith.status).toBe(200);
+      expect(resWith.body.worker.commentary).toEqual(commentarySnapshot);
+
+      const withoutMetrics: HealthWorkerStatus = {
+        running: true,
+        paused: false,
+        isSimulatorLeader: true,
+        commentaryEnabled: true,
+        lastError: null,
+        lastBallSeq: 42,
+        startedAt: "2026-12-26T06:00:00.000Z",
+      };
+      const appWithoutMetrics = createApp({
+        ...ctx,
+        getWorkerStatus: () => withoutMetrics,
+      });
+      const resWithout = await request(appWithoutMetrics).get("/api/health/details");
+      expect(resWithout.status).toBe(200);
+      expect("commentary" in resWithout.body.worker).toBe(true);
+      expect(resWithout.body.worker.commentary).toBeNull();
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
   it("wakes simulator on WebSocket connection and reflects upcoming-to-live transitions without WS viewers", async () => {
     const ctx = createTestContext();
     const redisSub = createRedisClient(ctx.env.redisUrl);

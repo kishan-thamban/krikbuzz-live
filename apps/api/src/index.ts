@@ -45,10 +45,11 @@ function main(): void {
               running: false,
               paused: false,
               isSimulatorLeader: false,
-              commentaryEnabled: false,
+              commentaryEnabled: commentaryConfigured,
               lastError: null,
               lastBallSeq: null,
               startedAt: new Date(0).toISOString(),
+              ...(commentaryConfigured ? { commentary: null } : {}),
             },
         }
       : {}),

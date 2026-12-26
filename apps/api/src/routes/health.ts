@@ -25,7 +25,7 @@ export interface HealthWorkerStatus {
     outboxPublished: number;
     reconcileRuns: number;
   };
-  commentary?: object;
+  commentary?: object | null;
 }
 
 export function createHealthRouter(deps: {
@@ -75,7 +75,12 @@ export function createHealthRouter(deps: {
       redis = "disconnected";
     }
 
-    const worker = deps.getWorkerStatus?.();
+    const rawWorker = deps.getWorkerStatus?.();
+    const worker = rawWorker
+      ? rawWorker.commentaryEnabled && rawWorker.commentary === undefined
+        ? { ...rawWorker, commentary: null }
+        : rawWorker
+      : undefined;
     const workerHealthy = worker ? worker.running === true : true;
     const healthy =
       database === "connected" &&
