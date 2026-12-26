@@ -1,0 +1,83 @@
+# AI Integrations & Realtime Engineering
+
+## 1. Every-Ball AI Commentary (Gemini Live API)
+
+- **Status:** **Implemented, tested locally, and verified live in production** (`commentary: true`).
+- **Model & Protocol:** Google Gemini Live API (`models/gemini-2.5-flash-native-audio-latest`) over `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` with `thinkingConfig: { thinkingBudget: 0 }`, `responseModalities: ["AUDIO"]`, `outputAudioTranscription: {}`, `contextWindowCompression: { slidingWindow: {} }`, and `sessionResumption`.
+- **Audio handling:** Native PCM audio chunks are **immediately discarded** without buffering, decoding, storing, or playing back; only `outputAudioTranscription` text is retained and persisted. Binary frames use `ws.binaryType = "arraybuffer"` so JSON frames decode synchronously in strict order.
+
+### Three-Session Pool & Continuous Pipeline
+- `GeminiLiveSessionPool` (`apps/worker/src/geminiLiveCommentary.ts`) maintains **3 independent persistent WebSocket sessions** (`COMMENTARY_LIVE_POOL_SIZE = 3`), rotating each session every **10 completed deliveries** with fresh authoritative match state.
+- Handles `GoAway` rotation, `1011`/`429` global cooldowns with `Retry-After`, connection backoff with jitter, and clean `pauseForIdle()` / `resume()`.
+- `CommentaryWorker` (`apps/worker/src/commentary.ts`) runs a **continuous non-blocking pipeline** in Live mode (`pumpLivePool` + `scheduleFlush`): as soon as **any** single session finishes, it buffers the result, triggers a non-blocking batched DB flush, and immediately dispatches the next oldest pending ball onto the freed slot (zero `Promise.allSettled` batch barrier).
+- **Early resolve on `generationComplete`:** Per Gemini Live protocol, final `outputTranscription` chunks arrive before `generationComplete`. Validated transcripts resolve immediately on `generationComplete` while holding the slot in `draining` state until `turnComplete` arrives (preventing interleaved turns). Invalid/empty transcripts wait for `turnComplete`. Live production verified **`lateTranscriptionChunks: 0`**.
+- **Zero-query fast path:** `extendCommentaryMatchContext()` advances the cached context in memory for contiguous sequential deliveries (`seq === lastSeq + 1`), allowing `tryFastDispatchBall()` to dispatch straight to Gemini Live without redundant pre-dispatch DB scans.
+
+### Strict Grounding Validation & Retry Behavior
+`validateLiveCommentaryTranscript()` enforces:
+- Non-empty, `<= 240` chars, plain broadcast text (no JSON/markdown/metadata prefixes).
+- Single sentence after deterministic `dedupeExactTrailingPhrase()` (handles exact repeated trailing clauses and zero-space full-sentence repeats) and `normalizeBroadcastLeadIn()` (`"FOUR! ..."` → `"Four — ..."`).
+- Rejects ungrounded batter totals (when `batterTotalRuns` is absent), incorrect team scores (against `scoreAfterDelivery`), unsupported wicket claims on non-wicket balls (after `maskNonDismissalWicketPhrases()` excludes safe terms like `mid-wicket`, `wicket-keeper`, `over the wicket`, `without losing a wicket`), and invented dismissal types when `dismissalType` is `null`.
+- Failed balls enter exponential backoff while head-of-line stall guards (`maxOrderWaitFailures = 2`, `orderStallTimeoutMs = 15_000ms`) ensure one rejected ball cannot permanently freeze newer live deliveries.
+
+### Atomic Persistence & Live Production Telemetry (`7ed4df5` / `4360e53`)
+- Persisted via single-round-trip atomic PostgreSQL CTE (`saveBallCommentary` / `saveBallCommentaries`) emitting `COMMENTARY_UPDATED` (`OutboxEvent.seq = NULL`, `payload.seq = <ball seq>`).
+- **Measured live production steady-state (2026-12-26T06:53Z):** `avgGenerationMs: 2039 ms`, `avgPersistMs: 320 ms`, `avgEndToEndMs: 3076 ms`, `backlogLagSeqs: 1`, `queueDepth: 0`, `status: "healthy"`, `lateTranscriptionChunks: 0`, `totalRateLimitHits: 0`.
+- **Measured live backlog drain (2026-12-26T07:34Z, post-restart):** `commentaryPerMin: 39` vs `simulatorPerMin: 20` (`backlogTrend: "draining"`, `busySessions: 3`, `totalRateLimitHits: 0`).
+
+---
+
+## 2. Ask the Match (Gemini 3.1 Flash Lite)
+
+- **Status:** **Implemented, tested locally, and enabled in production** (`askMatch: true`).
+- **Route:** Exact `POST /api/matches/:id/ask` (`{ question }` → `{ answer }`).
+- **Grounding:** `buildAskMatchContext()` (`packages/db/src/matchContext.ts`) computes innings totals, CRR, top scorer, highest wicket-taker, batting/bowling figures (extras-aware; excludes run-outs/retired-out/obstructing-the-field from bowler wickets), the last **10** deliveries, and an explicit `unavailableData` list (weather, venue, toss, career stats, future outcomes) straight from PostgreSQL.
+- **Safety:** User questions are tag-escaped (`<question>`) and treated strictly as untrusted input. Unsupported questions are refused without inventing facts.
+
+---
+
+## 3. Chat Moderation (Gemini 3.1 Flash Lite)
+
+- **Status:** **Implemented and tested locally; DISABLED in production** (`chatModeration: false` pending `MODERATION_PROVIDER=llm` on Render).
+- **Design:** Deterministic empty/control-char pre-check runs first (no LLM quota spent). `LlmModerationProvider` requests strict JSON `{"allowed": boolean, "reason"?: string}` validated with Zod.
+- **Fail-closed guarantees:**
+  - Blocked messages return HTTP **`422`**, are **never persisted**, **never queued**, and **never broadcast**.
+  - Unconfigured provider, malformed JSON, schema failure, HTTP error, timeout, or Redis outage return HTTP **`503`** (propagating bounded upstream `429 Retry-After` from `1`–`3600` s).
+
+---
+
+## 4. Shared API-Side LLM Quotas
+
+All API-side OpenAI-compatible LLM calls (Ask Match + chat moderation) share an atomic single-round-trip Redis Lua guard (`apps/api/src/middleware/llmQuota.ts`):
+- `LLM_RPM_LIMIT = 12` (headroom below Gemini 3.1 Flash Lite's 15 RPM free-tier limit)
+- `LLM_DAILY_LIMIT = 450` (headroom below 500 RPD free-tier limit, UTC-day rollout)
+- `ASK_DAILY_LIMIT = 200` (reserves daily headroom specifically for chat moderation)
+- `ASK_RATE_LIMIT = 10` per `60s` per IP
+- No counter is incremented when any bucket is already exhausted, and Redis outages fail closed with `503` + `Retry-After: 10`.
+
+---
+
+## 5. Innings Summary (G2) — Honest Status: `PARTIAL`
+
+`MatchFigures.tsx` displays a **deterministic, non-LLM 3-highlight summary strip** (Top Scorer, Best Bowler, Boundaries) computed directly from authoritative ball data. It is **not** LLM-generated or persisted as an innings-end summary; automatically calling an LLM for every looping demo innings (~240 innings/day when continuously watched) would risk exhausting the 500 RPD free-tier budget shared with Ask Match and moderation.
+
+---
+
+## 6. WebSocket Replay, Ordering & 50-Client Benchmark
+
+- **Protocol:** `/ws?matchId=<id>&since=<seq>` with subscribe-first Redis Pub/Sub handoff (`MatchWebSocketHub` + `OrderedClientStream`).
+- **Recovery:** Sequence gaps trigger bounded PostgreSQL catch-up (`100ms`, max 10 retries); Redis reconnects coalesce follow-up replays via `needsReconnectRecovery`. Frontend `useMatchStream` pairs WS reconnect with online/visibility catch-up and exponential HTTP fallback polling (`4s` → `30s`).
+- **Out-of-order commentary buffering:** `apps/web/src/lib/matchState.ts` buffers commentary events arriving ahead of their ball event (`pendingCommentaryBySeq`, bounded at `200` keys) and hydrates automatically when the ball or snapshot arrives.
+
+### Isolated Local 50-Client Load Test (`scripts/loadtest-50-ws.mjs`)
+
+> Executed locally against isolated `krikbuzz_test` + Redis DB `/1` on `main` @ `4360e53` (**not** run against production).
+
+| Metric | Measured Result | Requirement |
+|---|---:|---:|
+| Concurrent clients receiving all live balls | **50 / 50** (`300 / 300`) | 50 / 50 |
+| Missing / duplicate / out-of-order / errors | **0 / 0 / 0 / 0** | 0 |
+| Reconnect replay (`10` disconnected clients) | **10 / 10** | 10 / 10 |
+| Broadcast latency `p50` / `p95` / `p99` / `max` | **37 / 113 / 114 / 115 ms** | `< 1000 ms` |
+| Connect latency `p50` / `p95` / `max` | `584 / 752 / 754 ms` | — |
+| Memory delta (RSS / heap) | `+0.5 MB` / `+11.49 MB` | Bounded |

@@ -1,112 +1,248 @@
 # Krikbuzz Live
 
-Real-time cricket match centre featuring an always-available persistent demo match, ordered WebSocket delivery with replay recovery, over-by-over fan predictions and leaderboard, moderated fan chat, grounded Ask the Match Q&A, offline PWA scorecard shell, optional browser-native voice Q&A, and opt-in VAPID Web Push wicket alerts.
+**A real-time AI cricket match centre** engineered to deliver sub-second ball updates, zero-gap WebSocket reconnect replay, over-by-over fan predictions with a live leaderboard, moderated fan chat, grounded Ask the Match Q&A (with optional browser voice input/output), near-real-time every-ball AI commentary, an offline-capable PWA scorecard shell, and opt-in VAPID Web Push wicket alerts — all within a **$0/month free-tier infrastructure budget**.
 
-Designed to run at **$0/month** on free-tier hosting (Vercel Hobby, Render Free, Neon Free PostgreSQL, and Upstash Redis Free).
+- **Production Frontend:** https://krikbuzz-live-snowy-seven.vercel.app/
+- **Production API / WebSocket:** https://krikbuzz-api-w4bw.onrender.com (`wss://krikbuzz-api-w4bw.onrender.com/ws`)
+- **Repository:** `https://github.com/kishan-thamban/krikbuzz-live` (`main` @ `4360e53`)
 
 ---
 
-## Architecture
+## Key Capabilities
 
-```text
-krikbuzz-live/
-├── apps/
-│   ├── web/        React 19 + TypeScript + Vite SPA, PWA shell & Service Worker
-│   ├── api/        Express 5 REST API + native WebSocket hub (/ws)
-│   └── worker/     Demo simulator, transactional outbox relay, settlement,
-│                   optional AI commentary, and optional VAPID Web Push worker
-├── packages/
-│   ├── shared/     Shared Zod contracts, cricket rules, prediction scoring, LLM client
-│   └── db/         Prisma 7 schema, migrations, row locking, outbox & push helpers
-├── render.yaml     $0/month combined API + WS + embedded worker Blueprint
-├── vercel.json     SPA rewrite & security headers (mirrored in apps/web/vercel.json)
-└── DEPLOYMENT.md   Full zero-cost deployment guide & quota estimates
+- **Self-built persistent match engine:** Drives an auto-looping demo match (`id: "demo"`) at a `3000ms` start-to-start cadence with zero external live cricket API dependencies.
+- **Strict ordered realtime delivery:** Native WebSocket hub (`/ws?matchId=<id>&since=<seq>`) backed by Redis Pub/Sub and subscribe-first PostgreSQL catch-up replay with deduplication and gap recovery.
+- **Over-by-over fan predictions & leaderboard:** Row-locked submission before the first ball of the over (`0-5`, `6-10`, `11+`), exactly-once settlement (`10` exact / `3` adjacent / `0` otherwise), tie-aware competition ranking, and refresh recovery via `GET /api/matches/:id/predictions/me`.
+- **Moderated fan chat:** Persistent authenticated fan chat capped at **5 messages per 10 seconds per user** (atomic Redis Lua script), failing closed (`422` blocked, `503` unconfigured/outage) so unmoderated messages are never persisted or broadcast. *(Note: live production currently reports `chatModeration: false` pending `MODERATION_PROVIDER=llm` on Render.)*
+- **Every-ball AI commentary (live in production):** Asynchronous 3-session Gemini Live API pool (`models/gemini-2.5-flash-native-audio-latest`, audio discarded, text transcript used) with early `generationComplete` resolution, strict grounding validation, atomic PostgreSQL CTE persistence, and live telemetry on `GET /api/health/details`.
+- **Grounded Ask the Match + optional Voice I/O:** Pre-calculated PostgreSQL match context (`POST /api/matches/:id/ask`, `{ question }` → `{ answer }`) with explicit refusal of unavailable facts, shared RPM/RPD Redis quotas, and browser-native Web Speech / `speechSynthesis` controls.
+- **Offline PWA scorecard shell & opt-in Web Push:** Installable web manifest (SVG + 192×192 + 512×512 PNG icons), zero-dependency Service Worker excluding `/api/*` and `/ws` from caching, `localStorage` scorecard snapshot fallback, and VAPID Web Push wicket alerts *(disabled in production by default)*.
+
+---
+
+## Architecture & Tech Stack
+
+```mermaid
+flowchart LR
+    Web["React 19 PWA (Vercel Hobby)"]
+    API["Express 5 API + /ws Hub (Render Free)"]
+    Worker["Embedded Worker (Simulator, OutboxRelay, CommentaryWorker, Settlement, Optional Push)"]
+    PG[("PostgreSQL 17 (Neon Free)")]
+    Redis[("Redis 7 / Upstash Free (Pub/Sub, Locks, Rate Limits, Quotas)")]
+    GemLive["Gemini Live API (models/gemini-2.5-flash-native-audio-latest)"]
+    GemText["Gemini 3.1 Flash Lite (OpenAI-compat API)"]
+
+    Web <-->|REST + HTTPS| API
+    Web <-->|WSS /ws?matchId&since| API
+    API <--> PG
+    API <--> Redis
+    Worker <--> PG
+    Worker <--> Redis
+    Worker <-->|BidiGenerateContent WS (3 sessions)| GemLive
+    API <-->|Ask Match + Moderation (when enabled)| GemText
 ```
 
-### Key Reliability Guarantees
-- **Persistent match engine:** Single PostgreSQL `Match` row lock (`FOR UPDATE`) serializes ball insertion (`nextSeq`), prediction submission, and over settlement atomically with transactional `OutboxEvent` creation.
-- **Ordered realtime delivery:** WebSocket clients subscribe via `/ws?matchId=<id>&since=<seq>` with subscribe-first Redis Pub/Sub handoff, bounded PostgreSQL catch-up replay, deduplication by `(matchId, seq)`, and automatic reconnect/HTTP fallback polling.
-- **Start-to-start simulator scheduling:** `DemoMatchSimulator` schedules ticks from tick start (no overlapping executions or burst catch-ups) and coordinates leadership with a Redis lease renewed at ~`TTL/2` (`15s`).
-- **Fail-closed security & quotas:** Server-verified JWTs with `tokenVersion` revocation, atomic Redis Lua rate limits (`503` + `Retry-After` if Redis is unavailable), shared LLM RPM/RPD budgets, and opt-in Web Push with recoverable delivery leases.
+| Layer | Technology |
+|---|---|
+| Frontend | React 19, TypeScript, Vite 8, Tailwind CSS, React Router, Zustand, TanStack Query, Zod, `lucide-react` |
+| Backend | Node.js 22+, Express 5, `ws`, Helmet, CORS, Zod, Argon2id (`argon2`), JWT (`jsonwebtoken`), `ioredis`, `web-push` |
+| Database / ORM | PostgreSQL 17, Prisma 7 (`@prisma/adapter-pg` / `PrismaPg`), SQL `CHECK` constraints |
+| Realtime / Coordination | Redis 7 (local Docker) / Upstash Redis Free (prod TLS `rediss://`) |
+| AI Providers | Gemini Live API (every-ball commentary) + Gemini 3.1 Flash Lite OpenAI-compat endpoint (Ask Match & configured moderation) |
+| Monorepo / Tooling | `pnpm` 10.34 workspaces, TypeScript, Oxlint, Vitest 5 |
+| Deployment | Vercel Hobby (frontend), Render Free (combined API + WS + embedded worker), Neon Free, Upstash Redis Free |
+
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), [docs/API.md](./docs/API.md), [docs/DATABASE.md](./docs/DATABASE.md), [docs/AI_AND_REALTIME.md](./docs/AI_AND_REALTIME.md), and [docs/KNOWN_LIMITATIONS.md](./docs/KNOWN_LIMITATIONS.md) for deep dives.
 
 ---
 
-## Tech Stack
-
-- **Frontend:** React, TypeScript, Vite, Tailwind CSS, React Router, Zustand, TanStack Query, Vitest
-- **Backend:** Node.js 22+, Express 5, `ws`, Zod, Argon2id, JWT, `ioredis`, `web-push`
-- **Data:** PostgreSQL 17 (Prisma 7 + `PrismaPg`), Redis 7 (Pub/Sub, Lua rate limits, leader locks)
-- **Tooling:** pnpm workspaces, TypeScript, Oxlint, Vitest
-
----
-
-## Local Setup
+## Local Setup (Windows PowerShell 5.1)
 
 ### Prerequisites
 - Node.js `>= 22`
-- pnpm `10.x`
-- Docker (PostgreSQL 17 + Redis 7) or local PostgreSQL & Redis instances
+- `pnpm` `10.x`
+- Docker Desktop (for local PostgreSQL 17 + Redis 7 via `docker-compose.yml`), or local PostgreSQL and Redis instances
 
-### 1. Install dependencies & configure environment
+### 1. Install dependencies and start local services
 
 ```powershell
 pnpm install --frozen-lockfile
+docker compose up -d
+```
+
+This starts `krikbuzz-postgres` (`localhost:5432`, database `krikbuzz`) and `krikbuzz-redis` (`localhost:6379`).
+
+### 2. Configure environment files (`.env.example`)
+
+Copy `.env.example` to `apps/api/.env` (Git-ignored; never commit real secrets):
+
+```powershell
 Copy-Item .env.example apps/api/.env
 ```
 
-Set local development values in `apps/api/.env` (never commit `.env` files or secrets):
-- `DATABASE_URL` — local PostgreSQL URL (e.g., `postgresql://<user>:<pass>@localhost:5432/krikbuzz_dev`)
-- `DIRECT_URL` — direct PostgreSQL URL for migrations
-- `REDIS_URL` — local Redis URL (e.g., `redis://localhost:6379/0`)
-- `JWT_SECRET` — random string, at least 32 characters
-- `CORS_ORIGIN` — `http://localhost:5173`
+`apps/worker` automatically loads `apps/api/.env` when `DATABASE_URL` is not already set in the process environment.
 
-### 2. Generate Prisma client, migrate & seed
+| Variable | Required? | Default | Purpose |
+|---|---|---|---|
+| `NODE_ENV` | Optional | `development` | `development` \| `test` \| `production` |
+| `PORT` | Optional | `4000` | HTTP + WebSocket listen port |
+| `DATABASE_URL` | **Required** | — | PostgreSQL connection string (pooled in Neon prod) |
+| `DIRECT_URL` | Migrations | — | Direct PostgreSQL URL used by `prisma migrate deploy` |
+| `REDIS_URL` | Prod required | `redis://localhost:6379/0` | Redis URL (`rediss://` TLS on Upstash) |
+| `JWT_SECRET` | **Required** | — | Random secret (`>= 32` characters) |
+| `JWT_EXPIRES_IN` | Optional | `24h` | JWT lifetime (`<n><s\|m\|h\|d>`) |
+| `CORS_ORIGIN` | Prod required | `http://localhost:5173` | Comma-separated origin allowlist (no `*` in prod) |
+| `TRUST_PROXY` | Optional | `false` | `false`, `true`, or hop count (set `1` on Render) |
+| `EMBED_WORKER` | Optional | `false` | Run API, WS hub, and worker in one process (`true` on Render Free) |
+| `AUTH_SIGNUP_RATE_LIMIT` / `AUTH_LOGIN_RATE_LIMIT` / `AUTH_LOGIN_FAIL_LIMIT` / `AUTH_RATE_WINDOW_SEC` | Optional | `10` / `20` / `10` / `900` | Atomic Redis Lua auth rate limits |
+| `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` / `SEED_ADMIN_NAME` | Optional | unset / `Match Admin` | Optional admin account created by `seed.ts` |
+| `SEED_FAN_EMAIL` / `SEED_FAN_PASSWORD` / `SEED_FAN_NAME` | Optional | unset / `Demo Fan` | Optional fan account created by `seed.ts` |
+| `TEST_DATABASE_URL` / `TEST_REDIS_URL` | Tests only | — | Isolated `*_test` DB and non-zero Redis DB (e.g. `/1`) |
+| `DEMO_MATCH_ID` | Optional | `demo` | Simulated match identifier |
+| `SIMULATOR_INTERVAL_MS` | Optional | `2500` (`3000` in `render.yaml`) | Start-to-start delivery interval (`100`–`3000` ms) |
+| `SIMULATOR_LOCK_TTL_MS` | Optional | `30000` | Redis leader lock TTL (renews at ~`TTL/2`) |
+| `SIMULATOR_IDLE_PAUSE_MS` | Optional | `0` (`300000` in `render.yaml`) | Pause simulation after N ms with no active viewers |
+| `OUTBOX_POLL_INTERVAL_MS` / `OUTBOX_LEASE_SECONDS` / `OUTBOX_MAX_ATTEMPTS` / `OUTBOX_BACKOFF_BASE_MS` / `OUTBOX_RETENTION_DAYS` | Optional | `10000` / `30` / `10` / `2000` / `7` | Transactional outbox relay & retry config |
+| `RECONCILE_INTERVAL_MS` | Optional | `120000` | Periodic prediction settlement recovery sweep |
+| `BALL_RETENTION_ENABLED` / `BALL_RETENTION_DAYS` / `BALL_RETENTION_KEEP_COMPLETED_CYCLES` / `BALL_RETENTION_BATCH_SIZE` | Optional | `false` / `7` / `1` / `500` | Opt-in old-cycle `Ball` pruning (disabled by default) |
+| `MODERATION_PROVIDER` / `MODERATION_TIMEOUT_MS` | Optional | `unconfigured` / `3000` | Set `MODERATION_PROVIDER=llm` with `LLM_*` to enable chat moderation |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` / `LLM_TIMEOUT_MS` / `LLM_REASONING_EFFORT` | Optional | unset / `5000` / omitted | OpenAI-compatible provider (Ask Match + moderation); `LLM_API_KEY` also powers Gemini Live |
+| `LLM_RPM_LIMIT` / `LLM_DAILY_LIMIT` / `ASK_RATE_LIMIT` / `ASK_RATE_WINDOW_SEC` / `ASK_DAILY_LIMIT` | Optional | `12` / `450` / `10` / `60` / `200` | Shared atomic Redis LLM quotas + per-IP Ask Match limit |
+| `COMMENTARY_ENABLED` / `COMMENTARY_PROVIDER` | Optional | `false` / `gemini-live` | Enable async commentary worker (`gemini-live` or `openai-compatible`) |
+| `COMMENTARY_LIVE_MODEL` / `COMMENTARY_LIVE_POOL_SIZE` / `COMMENTARY_LIVE_ROTATE_AFTER` / `COMMENTARY_LIVE_TIMEOUT_MS` | Optional | `models/gemini-2.5-flash-native-audio-latest` / `3` / `10` / `15000` | Gemini Live pool settings |
+| `COMMENTARY_POLL_INTERVAL_MS` / `COMMENTARY_BATCH_SIZE` / `COMMENTARY_RETRY_BASE_MS` | Optional | `1000` / `5` / `2000` | Worker poll, batch, and retry backoff defaults |
+| `WEB_PUSH_ENABLED` / `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Optional | `false` / unset | Optional standard Web Push VAPID wicket alerts |
+
+*(Never commit `.env` files, API keys, passwords, or database credentials.)*
+
+### 3. Generate Prisma client, create test database, migrate, and seed
 
 ```powershell
 pnpm --filter @krikbuzz/db db:generate
 pnpm --filter @krikbuzz/db db:deploy
+# Optional: create isolated test DB once for integration tests
+docker exec krikbuzz-postgres psql -U krikbuzz -d postgres -c "CREATE DATABASE krikbuzz_test;"
+$env:DATABASE_URL="postgresql://krikbuzz:krikbuzz_dev@localhost:5432/krikbuzz_test"
+pnpm --filter @krikbuzz/db db:deploy
+# Seed demo match (and optional accounts if SEED_* vars are set in apps/api/.env)
 pnpm --filter @krikbuzz/api seed
 ```
 
-### 3. Run locally
+### 4. Start development processes
 
 ```powershell
-pnpm dev:api
-pnpm dev:worker
-pnpm dev:web
+pnpm dev:api      # Express API + WebSocket hub on http://localhost:4000
+pnpm dev:worker   # Simulator, outbox relay, settlement, commentary (if enabled)
+pnpm dev:web      # Vite frontend on http://localhost:5173
 ```
 
-*(Or set `EMBED_WORKER=true` on the API to run API, WebSocket hub, and worker in a single process, matching the Render Free deployment.)*
+*(Alternatively, set `EMBED_WORKER=true` in `apps/api/.env` to run API, WS hub, and worker in one process like Render Free.)*
 
 ---
 
-## Testing & Verification Commands
+## Test Accounts & Credentials Policy
 
-Backend integration tests require isolated `TEST_DATABASE_URL` (database name ending in `_test`) and `TEST_REDIS_URL` (separate DB index such as `/1`):
+**No hardcoded passwords or production credentials are published in this repository.**
+
+- **Fan account:** Create locally or via the UI using `POST /api/auth/signup` with `{ "email", "password", "name" }`. Signup always assigns role `"fan"` server-side (client-supplied roles are stripped).
+- **Admin account:** `apps/api/src/scripts/seed.ts` creates an `"admin"` user only when both `SEED_ADMIN_EMAIL` and `SEED_ADMIN_PASSWORD` (and optional `SEED_ADMIN_NAME`, default `"Match Admin"`) are supplied via local environment variables at seed time. Re-running the seed preserves existing admin credentials and refuses to silently promote an existing `FAN` account to `ADMIN`.
+- **Optional seeded fan:** Similarly supported via `SEED_FAN_EMAIL`, `SEED_FAN_PASSWORD`, and optional `SEED_FAN_NAME` (default `"Demo Fan"`).
+
+---
+
+## Verification Commands & Current Results
 
 ```powershell
 pnpm build
 pnpm typecheck
 pnpm lint
-pnpm test
+
+# Package test suites (isolated krikbuzz_test + Redis DB /1)
+$env:NODE_ENV="test"
+$env:TEST_DATABASE_URL="postgresql://krikbuzz:krikbuzz_dev@localhost:5432/krikbuzz_test"
+$env:TEST_REDIS_URL="redis://localhost:6379/1"
+pnpm --filter @krikbuzz/shared test
+pnpm --filter web test
+pnpm --filter @krikbuzz/worker exec vitest run --fileParallelism=false
+pnpm --filter @krikbuzz/api test
+
+# Reproducible isolated 50-client WebSocket load test (NEVER run against production)
+node scripts/loadtest-50-ws.mjs
 ```
 
-Health & capability checks:
-- `GET /api/health` — lightweight liveness probe (`200 { "status": "ok" }`, does not touch DB/Redis or wake an idle simulator).
-- `GET /api/health/details` — checks PostgreSQL, Redis, failed outbox count, and embedded worker status/metrics (`503` if degraded).
-- `GET /api/capabilities` — secret-free flags reporting which optional features are enabled (`chatModeration`, `askMatch`, `commentary`, `wicketPush`).
+### Verified Automated Test Totals (`main` @ `4360e53`)
+
+| Package | Test Files | Passed | Failed | Skipped |
+|---|---:|---:|---:|---:|
+| `@krikbuzz/shared` | 5 | **26** | 0 | 0 |
+| `web` | 6 | **56** | 0 | 0 |
+| `@krikbuzz/worker` | 6 | **61** | 0 | 0 |
+| `@krikbuzz/api` | 16 | **105** | 0 | 0 |
+| **Total** | **33** | **248** | **0** | **0** |
+
+- `pnpm build`: **5/5** packages passed.
+- `pnpm typecheck`: **5/5** packages passed.
+- `pnpm lint`: **5/5** packages passed (0 warnings, 0 errors).
+
+### Isolated Local 50-Client WebSocket Load Test (`scripts/loadtest-50-ws.mjs`)
+
+> **Important:** These are **isolated local test results** (`krikbuzz_test` + Redis DB `/1`), **not** production load-test results. Production load testing is intentionally not executed.
+
+- **Clients:** `50/50` received all emitted live balls (`300/300` deliveries)
+- **Integrity:** `0` missing, `0` duplicates, `0` out-of-order clients, `0` connection errors
+- **Reconnect replay:** `10/10` disconnected clients replayed missed deliveries strictly in order from `since=<lastSeq>`
+- **Broadcast latency:** **`p50 37 ms`** · **`p95 113 ms`** · **`p99 114 ms`** · **`max 115 ms`** (target: `< 1000 ms`)
+- **Resource delta:** `+0.5 MB` RSS, `+11.49 MB` heap, `1.44M` Redis memory
 
 ---
 
-## Deployment & $0/Month Constraints
+## Original Specification Feature Status
 
-See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for the complete Render Free + Neon Free + Upstash Redis Free + Vercel Hobby deployment checklist and monthly quota calculations.
+| Requirement | Area | Status | Notes |
+|---|---|---|---|
+| **M1** | Auth & roles (signup, login, Bearer JWT, Argon2id, FAN/ADMIN RBAC, `tokenVersion` logout) | **Implemented · Tested locally** | Verified via `auth.test.ts`; server-side enforcement |
+| **M2** | Live feed & data model (persistent monotonic `seq`, extras, dismissals, innings loop, SQL CHECKs) | **Implemented · Tested locally · Verified in production** | Live `demo` match active (`cycle: 42`, `seq: 9901+`) |
+| **M3** | Realtime WebSocket hub (`/ws?matchId&since`), replay, dedup, Redis Pub/Sub | **Implemented · Tested locally · Verified in production** | 50-client `< 1s` test **passed locally**; production 50-client **unverified** |
+| **M4** | Predictions (`0-5`, `6-10`, `11+`), lock at over start, `10/3/0` scoring, leaderboard | **Implemented · Tested locally · Verified in production** | Live leaderboard returns settled predictions |
+| **M5** | Fan chat (`POST /api/matches/:id/chat`, `5/10s` RL, persistence, WS broadcast, moderation) | **Implemented · Tested locally · Disabled in production** | Live `/api/capabilities` reports `chatModeration: false` (`503` fail-closed pending `MODERATION_PROVIDER=llm`) |
+| **M6(a)** | Every-ball AI commentary (async Gemini Live 3-session pool, ordered persistence) | **Implemented · Tested locally · Verified in production** | Live `commentary: true`, `avgEndToEndMs: 3076ms` steady-state, `0–1` lag |
+| **M6(b)** | Ask the Match (`POST /api/matches/:id/ask`, grounded facts, refusal, quotas) | **Implemented · Tested locally · Verified in production** | Live `/api/capabilities` reports `askMatch: true` |
+| **M6(c)** | AI chat moderation (strict JSON, `422` block, fail-closed `503`) | **Implemented · Tested locally · Disabled in production** | Pending `MODERATION_PROVIDER=llm` on Render |
+| **M7** | Product quality (responsive UI, states, keyboard nav, ARIA) | **Implemented · Tested locally · Partial (AT unverified)** | Physical screen-reader testing (NVDA/VoiceOver) unverified |
+| **G1** | Redis Pub/Sub & two-instance scaling | **Implemented · Tested locally · Single-instance in production** | Tested in `wsMultiInstance.test.ts`; prod runs 1 Render Free instance |
+| **G2** | AI innings summary with three highlights | **Partial** | Deterministic grounded 3-highlight strip (Top Scorer, Best Bowler, Boundaries); **not** LLM-generated or persisted |
+| **B1** | Web Push wicket notifications (VAPID, recoverable leases) | **Implemented · Tested locally · Disabled in production** | Live `/api/capabilities` reports `wicketPush: false` |
+| **B2** | Offline PWA scorecard (`manifest.webmanifest`, `sw.js`, `scorecardCache.ts`) | **Implemented · Tested locally · Partial (device unverified)** | Live manifest `200 OK`, SW bypass tested; physical offline install test pending |
+| **B3** | Voice Ask the Match (Web Speech + `speechSynthesis`) | **Implemented · Unverified on physical devices** | Graceful text-only fallbacks included; real mic/TTS device check pending |
 
-- **Idle pause (`SIMULATOR_IDLE_PAUSE_MS=300000`):** After 5 minutes without active WebSocket viewers or non-passive match API traffic, the simulator pauses, releases its Redis leader lock, and stops background SQL polling so Neon can scale to zero and Upstash stays within its 500k commands/month free limit.
-- **Render Free cold starts:** The free web service spins down after 15 minutes of inactivity (~30–60s cold wake-up).
-- **Disabled optional features by default:** To maintain $0/month cost and safe fail-closed defaults, the following are disabled in `render.yaml` until explicitly configured with keys:
-  - AI chat moderation (`MODERATION_PROVIDER=unconfigured` → chat sending returns `503` until configured)
-  - Ask the Match (returns `503` until `LLM_*` variables are configured)
-  - AI ball commentary (`COMMENTARY_ENABLED=false`)
-  - Background Web Push wicket alerts (`WEB_PUSH_ENABLED=false`; run `npx web-push generate-vapid-keys` to generate keys when enabling)
+---
+
+## AI Usage Log
+
+| Feature | Model / Provider | Input Context Supplied | Output & Validation | Quotas, Fallback & Production Status |
+|---|---|---|---|---|
+| **Every-ball commentary** | Google Gemini Live API — `models/gemini-2.5-flash-native-audio-latest` (`BidiGenerateContent`, `thinkingBudget: 0`) | Grounded `<delivery>` JSON (outcome, runs/extras on current ball, authoritative score/batter/bowler totals) + `<match_state>` summary on session open/rotation | Streams PCM audio (**immediately discarded**; never buffered/stored) + `outputAudioTranscription` text. Resolved on `generationComplete`; strictly validated for length (`<= 240`), single sentence, metadata prefix, batter totals, team score, wicket/dismissal claims, and exact repeat dedupe | 3-session pool rotating every 10 deliveries. Failed outputs retry with backoff (no rule-based replacement). **Verified live in production** (`commentary: true`) |
+| **Ask the Match** | Google Gemini 3.1 Flash Lite — `gemini-3.1-flash-lite` (OpenAI-compatible endpoint via `LlmClient`) | Pre-calculated `buildAskMatchContext` JSON (innings scores, batting/bowling figures, top scorer, top wicket-taker, last 10 deliveries, explicit `unavailableData` list) + escaped `<question>` | Plain-text grounded answer; refuses unsupported questions. Never receives full history or PII | Shared Redis Lua quota (`LLM_RPM_LIMIT=12`, `LLM_DAILY_LIMIT=450`, `ASK_DAILY_LIMIT=200`) + per-IP `10/60s`. Fails closed (`429`/`503`). **Enabled in production** (`askMatch: true`) |
+| **Chat moderation** | Google Gemini 3.1 Flash Lite — `gemini-3.1-flash-lite` (same `LlmClient`) | Escaped `<message>` text only (after deterministic empty/control-char pre-check) | Strict JSON `{"allowed": boolean, "reason"?: string}` validated with Zod. Blocks with HTTP `422` (never persisted/broadcast) | Shares `LLM_RPM_LIMIT=12` & `LLM_DAILY_LIMIT=450`. Fails closed (`503`) on timeout/error/malformed JSON/Redis outage. **Disabled in production** (`chatModeration: false` pending `MODERATION_PROVIDER=llm`) |
+| **3-highlight innings summary (G2)** | **None (deterministic TypeScript)** | Client-side ball list for selected innings | Top Scorer, Best Bowler, Boundaries (`MatchFigures.tsx`) | Not an LLM feature; avoids consuming 500 RPD quota on auto-looping demo cycles |
+
+---
+
+## Honest Limitations & Free-Tier Behavior
+
+- **5-minute idle pause (`SIMULATOR_IDLE_PAUSE_MS=300000`):** While any WebSocket viewer is connected (or non-passive match API traffic arrives), the simulator drives `demo` continuously at `3000ms` start-to-start. After 5 minutes with no qualifying viewers, it pauses and releases its lock so Neon scales to zero and Upstash stays within 500k commands/month. Opening `/matches/demo` resumes cleanly from persisted PostgreSQL `nextSeq`. `GET /api/health` polling does **not** keep the simulator active.
+- **Render Free cold starts:** Render Free sleeps after 15 minutes with zero inbound HTTP requests (~30–60s cold wake-up).
+- **Single-instance production vs multi-instance code:** Production runs 1 Render Free service; multi-instance Redis Pub/Sub fan-out is verified locally (`wsMultiInstance.test.ts`).
+- **Chat moderation pending activation:** Requires manually setting `MODERATION_PROVIDER=llm` in the Render dashboard.
+- **Unverified physical-device checks:** Offline PWA install, Voice Ask Match microphone/TTS, and screen-reader AT tests remain manual checklist items (see [docs/KNOWN_LIMITATIONS.md](./docs/KNOWN_LIMITATIONS.md)).
+
+---
+
+## Documentation Index
+
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — System design, diagrams, package boundaries, data model, and engineering trade-offs
+- [docs/API.md](./docs/API.md) — Exact REST endpoint contracts, status codes, rate limits, and WebSocket event schemas
+- [docs/DATABASE.md](./docs/DATABASE.md) — Prisma schema, indexes, SQL `CHECK` constraints, migrations, locking, outbox, and retention
+- [docs/AI_AND_REALTIME.md](./docs/AI_AND_REALTIME.md) — Gemini Live pool, grounding validator, atomic CTE persistence, quotas, WS replay, and 50-client results
+- [docs/KNOWN_LIMITATIONS.md](./docs/KNOWN_LIMITATIONS.md) — Implemented vs tested vs live vs disabled vs unverified breakdown
+- [DEPLOYMENT.md](./DEPLOYMENT.md) — Zero-cost deployment guide for Vercel, Render, Neon, Upstash, and Google AI Studio
