@@ -85,7 +85,8 @@ export const LIVE_COMMENTARY_SYSTEM_INSTRUCTIONS = [
   "NEVER state a batter's innings total (for example, 'out for 0' or 'moves to 12') unless batterTotalRuns is explicitly provided in <delivery>.",
   "NEVER invent player actions, shot types, fielding details, venues, weather, partnerships, milestones, or career statistics.",
   "NEVER infer a wicket dismissal type (such as bowled, caught, lbw, stumped, or run out) unless wicket.fell is true and wicket.dismissalType is explicitly provided.",
-  "If wicket.fell is false, never claim a wicket fell.",
+  "If wicket.fell is false, never claim a wicket fell and avoid the word 'wicket' unless citing the bowling angle.",
+  "Do NOT invent fielding positions (such as mid-wicket or wicket-keeper) unless provided.",
   "Do NOT read out metadata labels such as 'Over 0, ball 1' or '0.1:'.",
   "Do NOT start with a separate exclamation sentence like 'WICKET!' before a second sentence — write one unified sentence.",
   "Respond with plain text only — no JSON, no markdown, no quotes, no analysis, no explanations, no alternatives.",
@@ -184,7 +185,20 @@ function hasMultipleSentences(text: string): boolean {
  * matching or broad sentence merging.
  */
 export function dedupeExactTrailingPhrase(text: string): string {
-  // Handle exact repeated trailing sentence/clause separated by `. `, `! `, or `? `.
+  // 1) Handle exact repeated full sentence concatenated with NO space (e.g. `loss.Yashasvi...loss.`).
+  if (text.length >= 12 && text.length % 2 === 0) {
+    const half = text.length / 2;
+    const endChar = text[half - 1];
+    if (endChar === "." || endChar === "!" || endChar === "?") {
+      const firstHalf = text.slice(0, half);
+      const secondHalf = text.slice(half);
+      if (firstHalf.toLowerCase() === secondHalf.toLowerCase()) {
+        return firstHalf;
+      }
+    }
+  }
+
+  // 2) Handle exact repeated trailing sentence/clause separated by `. `, `! `, or `? `.
   const maskedDecimals = text.replace(/(?<=\d)\.(?=\d)/g, "_");
   const lastBoundary = Math.max(
     maskedDecimals.lastIndexOf(". "),
@@ -233,6 +247,30 @@ export function normalizeBroadcastLeadIn(text: string): string {
   const lead = rawLead.charAt(0).toUpperCase() + rawLead.slice(1).toLowerCase();
   const rest = match[2]!.trim();
   return `${lead} — ${rest}`;
+}
+
+/**
+ * Masks unambiguously non-dismissal cricket terms containing the word "wicket"
+ * (e.g. "mid-wicket", "wicket-keeper", "over the wicket", "without losing a wicket")
+ * BEFORE evaluating false wicket-fall claims on non-wicket deliveries.
+ * Never masks actual dismissal phrases such as "hit wicket", "wicket falls",
+ * "takes a wicket", "Wicket!", "is out", "bowled", "lbw", or "departs".
+ */
+export function maskNonDismissalWicketPhrases(text: string): string {
+  return text
+    .replace(
+      /\b(?:mid-wicket|midwicket|wicket-keeper|wicketkeeper|wicket-keeping|wicketkeeping|wicket-to-wicket)\b/gi,
+      " ",
+    )
+    .replace(
+      /\b(?:from\s+)?(?:over|around|round|across|behind|down|in\s+front\s+of|near|beside|past|at|to|on)\s+the\s+wicket\b/gi,
+      " ",
+    )
+    .replace(/\bbetween\s+the\s+wickets\b/gi, " ")
+    .replace(
+      /\bwithout\s+(?:losing\s+)?a\s+wicket\b|\bwithout\s+loss\s+of\s+a\s+wicket\b|\bfor\s+no\s+wickets?\b|\bno\s+wickets?(?:\s+(?:lost|fell|taken|down))?\b|\bwickets?\s+intact\b|\b(?:keep|keeps|keeping|protect|protects|protecting|guard|guards|guarding|save|saves|saving|defend|defends|defending)\s+(?:his|her|their|the)\s+wicket\b/gi,
+      " ",
+    );
 }
 
 /**
@@ -308,11 +346,12 @@ export function validateLiveCommentaryTranscript(
     }
   }
 
-  // Reject clear wicket claims on non-wicket balls.
+  // Reject clear wicket claims on non-wicket balls (ignoring non-dismissal cricket terms).
   if (!context.wicket.fell) {
+    const dismissalCheckText = maskNonDismissalWicketPhrases(collapsed);
     if (
       /\b(wicket!?|is\s+out|out!|lbw|stumped|run\s+out|is\s+bowled|clean\s+bowled|bowled\s+him|bowled\s+her|castled|shatters?\s+the\s+stumps|is\s+caught|caught\s+out|departs|dismissed|dismisses|hit\s+wicket)\b/i.test(
-        collapsed,
+        dismissalCheckText,
       )
     ) {
       return { valid: false, text: null, reason: "unsupported_wicket_claim" };
@@ -367,6 +406,8 @@ export interface LiveGenerationResult {
   model: string;
   sessionId: string;
   latencyMs: number;
+  queueWaitMs?: number;
+  validationMs?: number;
   generationCompleteMs: number | null;
   audioChunksDiscarded: number;
   usageMetadata: Record<string, unknown> | null;
@@ -418,6 +459,7 @@ export interface GeminiLiveSessionPoolOptions {
 interface PendingTurn {
   correlation: CommentaryCorrelation;
   context: GeminiLiveDeliveryContext;
+  enqueuedAtMs: number;
   startedAtMs: number;
   transcriptParts: string[];
   generationCompleteMs: number | null;
@@ -431,6 +473,7 @@ interface PendingTurn {
 interface QueuedRequest {
   correlation: CommentaryCorrelation;
   context: GeminiLiveDeliveryContext;
+  enqueuedAtMs: number;
   getSummary?: () => Promise<CommentaryMatchSummary | null>;
   resolve: (result: LiveGenerationResult) => void;
   reject: (err: unknown) => void;
@@ -947,8 +990,11 @@ export class GeminiLiveSessionPool {
     clearTimeout(turn.timer);
 
     const latencyMs = Math.max(0, this.now() - turn.startedAtMs);
+    const queueWaitMs = Math.max(0, turn.startedAtMs - turn.enqueuedAtMs);
     const rawTranscript = turn.transcriptParts.join("");
+    const validationStartMs = this.now();
     const validation = validateLiveCommentaryTranscript(rawTranscript, turn.context);
+    const validationMs = Math.max(0, this.now() - validationStartMs);
 
     slot.status = "idle";
 
@@ -972,6 +1018,8 @@ export class GeminiLiveSessionPool {
         model: this.model,
         sessionId: slot.id,
         latencyMs,
+        queueWaitMs,
+        validationMs,
         generationCompleteMs: turn.generationCompleteMs,
         audioChunksDiscarded: turn.audioChunksDiscarded,
         usageMetadata: turn.usageMetadata,
@@ -1136,6 +1184,7 @@ export class GeminiLiveSessionPool {
     slot.activeTurn = {
       correlation: { ...request.correlation },
       context: request.context,
+      enqueuedAtMs: request.enqueuedAtMs,
       startedAtMs,
       transcriptParts: [],
       generationCompleteMs: null,
@@ -1202,13 +1251,14 @@ export class GeminiLiveSessionPool {
       return Promise.reject(new CommentaryPoolPausedError());
     }
 
+    const enqueuedAtMs = this.now();
     const slot = this.pickAvailableSlot();
     if (!slot) {
       if (this.queue.length >= this.maxQueueSize) {
         return Promise.reject(new CommentaryPoolBusyError());
       }
       return new Promise<LiveGenerationResult>((resolve, reject) => {
-        this.queue.push({ correlation, context, getSummary, resolve, reject });
+        this.queue.push({ correlation, context, enqueuedAtMs, getSummary, resolve, reject });
       });
     }
 
@@ -1216,6 +1266,7 @@ export class GeminiLiveSessionPool {
       void this.dispatchOnSlot(slot, {
         correlation,
         context,
+        enqueuedAtMs,
         getSummary,
         resolve,
         reject,

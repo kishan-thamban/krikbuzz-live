@@ -25,6 +25,7 @@ export interface HealthWorkerStatus {
     outboxPublished: number;
     reconcileRuns: number;
   };
+  commentary?: object;
 }
 
 export function createHealthRouter(deps: {

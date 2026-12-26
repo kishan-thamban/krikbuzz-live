@@ -6,7 +6,7 @@ import {
 } from "@krikbuzz/db";
 import { createOpenAiCompatibleLlmClient, type LlmClient } from "@krikbuzz/shared";
 import { Redis } from "ioredis";
-import { CommentaryWorker } from "./commentary.js";
+import { CommentaryWorker, type CommentaryMetricsSnapshot } from "./commentary.js";
 import type { WorkerEnv } from "./env.js";
 import { GeminiLiveSessionPool } from "./geminiLiveCommentary.js";
 import { OutboxRelay } from "./outboxRelay.js";
@@ -42,6 +42,7 @@ export interface WorkerRuntimeStatus {
   lastBallSeq: number | null;
   startedAt: string;
   metrics: WorkerRuntimeMetrics;
+  commentary?: CommentaryMetricsSnapshot;
 }
 
 export interface WorkerRuntime {
@@ -268,6 +269,7 @@ export function startWorkerRuntime(
         `[sim:${ball.matchId}] seq=${ball.seq} cycle=${ball.cycle} inn=${ball.innings} ${ball.over}.${ball.ball}${ball.legalBall ? "" : "*"} runs=${ball.totalRuns}${ball.wicket ? " W" : ""} -> ${score.runs}/${score.wickets} (${score.overs}) [startDt=${simMetrics.lastTickStartIntervalMs ?? "n/a"}ms commitDt=${simMetrics.lastCommittedIntervalMs ?? "n/a"}ms prevTick=${simMetrics.lastTickDurationMs ?? "n/a"}ms]`,
       );
       relay.nudge();
+      commentaryWorker?.recordSimulatorBall(ball.seq);
       commentaryWorker?.nudge();
       if (ball.wicket) {
         pushWorker?.nudge();
@@ -369,6 +371,21 @@ export function startWorkerRuntime(
     }, BALL_RETENTION_SWEEP_INTERVAL_MS);
   }
 
+  // Emit concise structured commentary telemetry every 30s while active.
+  let commentaryMetricsInterval: NodeJS.Timeout | null = null;
+  if (commentaryWorker) {
+    commentaryMetricsInterval = setInterval(() => {
+      if (!running || isIdle()) return;
+      console.log(
+        JSON.stringify({
+          level: "info",
+          event: "commentary_metrics",
+          ...commentaryWorker.metrics,
+        }),
+      );
+    }, 30_000);
+  }
+
   // Enable relay.nudge() while driving the fallback timer ourselves so idle
   // polling pauses cleanly when zero viewers are connected.
   relay.start({ enableTimer: false });
@@ -401,6 +418,10 @@ export function startWorkerRuntime(
     if (ballRetentionInterval) {
       clearInterval(ballRetentionInterval);
       ballRetentionInterval = null;
+    }
+    if (commentaryMetricsInterval) {
+      clearInterval(commentaryMetricsInterval);
+      commentaryMetricsInterval = null;
     }
     if (relayTimer) {
       clearTimeout(relayTimer);
@@ -439,6 +460,7 @@ export function startWorkerRuntime(
           outboxPublished: relayMetrics.published,
           reconcileRuns,
         },
+        ...(commentaryWorker ? { commentary: commentaryWorker.metrics } : {}),
       };
     },
     notifyActivity,

@@ -347,3 +347,157 @@ export async function saveBallCommentary(
     };
   });
 }
+
+/**
+ * Persists a contiguous ordered batch of commentary rows atomically in ONE
+ * PostgreSQL transaction, eliminating per-ball transaction round-trip latency
+ * while preserving `WHERE commentary IS NULL` deduplication and strict
+ * ascending `seq` outbox ordering.
+ */
+export async function saveBallCommentaries(
+  prisma: PrismaClient,
+  inputs: Array<{ ballId: string; commentary: string }>,
+): Promise<SaveCommentaryResult[]> {
+  if (inputs.length === 0) return [];
+  if (inputs.length === 1) {
+    const single = await saveBallCommentary(prisma, inputs[0]!);
+    return single ? [single] : [];
+  }
+
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  const texts: string[] = [];
+  for (const item of inputs) {
+    const cleaned = item.commentary.trim();
+    if (cleaned.length === 0) {
+      throw new Error("Commentary text must be non-empty");
+    }
+    if (seen.has(item.ballId)) continue;
+    seen.add(item.ballId);
+    ids.push(item.ballId);
+    texts.push(cleaned);
+  }
+
+  if (ids.length === 0) return [];
+
+  return prisma.$transaction(async (tx) => {
+    const updatedRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        matchId: string;
+        seq: number;
+        commentary: string;
+        commentaryAt: Date;
+      }>
+    >`
+      UPDATE "Ball" AS b
+      SET "commentary" = v."commentary", "commentaryAt" = NOW()
+      FROM (
+        SELECT unnest(${ids}::text[]) AS "id",
+               unnest(${texts}::text[]) AS "commentary"
+      ) AS v
+      WHERE b."id" = v."id" AND b."commentary" IS NULL
+      RETURNING b."id", b."matchId", b."seq", b."commentary", b."commentaryAt"
+    `;
+
+    if (updatedRows.length === 0) {
+      return [];
+    }
+
+    updatedRows.sort((a, b) =>
+      a.matchId === b.matchId ? a.seq - b.seq : a.matchId.localeCompare(b.matchId),
+    );
+
+    const baseMs = Date.now();
+    const outboxRows = updatedRows.map((row, idx) => {
+      const commentaryAtIso = row.commentaryAt.toISOString();
+      const streamEvent: CommentaryStreamEvent = {
+        type: "commentary",
+        eventId: getCommentaryEventKey(row.matchId, row.seq),
+        matchId: row.matchId,
+        seq: row.seq,
+        commentary: row.commentary,
+        commentaryAt: commentaryAtIso,
+      };
+      return {
+        row,
+        commentaryAtIso,
+        streamEvent,
+        data: {
+          matchId: row.matchId,
+          eventType: OUTBOX_EVENT_TYPES.COMMENTARY_UPDATED,
+          aggregateId: row.id,
+          seq: null,
+          payload: streamEvent as unknown as Prisma.InputJsonValue,
+          status: OutboxStatus.PENDING,
+          attempts: 0,
+          createdAt: new Date(baseMs + idx),
+        },
+      };
+    });
+
+    const created = await tx.outboxEvent.createManyAndReturn({
+      data: outboxRows.map((item) => item.data),
+      select: { id: true, aggregateId: true },
+    });
+    const outboxIdByBallId = new Map(
+      created.map((row) => [row.aggregateId, row.id]),
+    );
+
+    return outboxRows.map((item) => ({
+      matchId: item.row.matchId,
+      seq: item.row.seq,
+      commentary: item.row.commentary,
+      commentaryAt: item.commentaryAtIso,
+      outboxEventId: outboxIdByBallId.get(item.row.id) ?? "",
+      streamEvent: item.streamEvent,
+    }));
+  });
+}
+
+export interface CommentaryBacklogSnapshot {
+  queueDepth: number;
+  oldestPendingSeq: number | null;
+  oldestPendingAtMs: number | null;
+  newestSimulatorSeq: number | null;
+  newestCommentarySeq: number | null;
+}
+
+/**
+ * Computes active-cycle commentary backlog depth, oldest pending delivery, and
+ * newest simulator vs commentary sequence numbers in one lightweight query.
+ */
+export async function getCommentaryBacklogSnapshot(
+  prisma: PrismaClient,
+  matchId?: string,
+): Promise<CommentaryBacklogSnapshot> {
+  const filterMatchId = matchId ?? null;
+  const rows = await prisma.$queryRaw<
+    Array<{
+      queueDepth: number | bigint;
+      oldestPendingSeq: number | null;
+      oldestPendingAt: Date | null;
+      newestSimulatorSeq: number | null;
+      newestCommentarySeq: number | null;
+    }>
+  >`
+    SELECT
+      COUNT(*) FILTER (WHERE b."commentary" IS NULL)::int AS "queueDepth",
+      MIN(b."seq") FILTER (WHERE b."commentary" IS NULL) AS "oldestPendingSeq",
+      MIN(b."timestamp") FILTER (WHERE b."commentary" IS NULL) AS "oldestPendingAt",
+      MAX(b."seq") AS "newestSimulatorSeq",
+      MAX(b."seq") FILTER (WHERE b."commentary" IS NOT NULL) AS "newestCommentarySeq"
+    FROM "Ball" b
+    INNER JOIN "Match" m ON m."id" = b."matchId"
+    WHERE b."cycle" = m."cycle"
+      AND (CAST(${filterMatchId} AS text) IS NULL OR b."matchId" = ${filterMatchId})
+  `;
+  const row = rows[0];
+  return {
+    queueDepth: Number(row?.queueDepth ?? 0),
+    oldestPendingSeq: row?.oldestPendingSeq ?? null,
+    oldestPendingAtMs: row?.oldestPendingAt ? row.oldestPendingAt.getTime() : null,
+    newestSimulatorSeq: row?.newestSimulatorSeq ?? null,
+    newestCommentarySeq: row?.newestCommentarySeq ?? null,
+  };
+}

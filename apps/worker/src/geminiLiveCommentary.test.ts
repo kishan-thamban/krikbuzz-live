@@ -4,8 +4,10 @@ import {
   appendNextBall,
   buildCommentaryMatchContext,
   createPrismaClient,
+  getCommentaryBacklogSnapshot,
   MatchStatus,
   OutboxStatus,
+  saveBallCommentaries,
   type CommentaryMatchSummary,
   type PrismaClient,
 } from "@krikbuzz/db";
@@ -22,6 +24,7 @@ import {
   DEFAULT_WS_FACTORY,
   describeLiveFrameType,
   GeminiLiveSessionPool,
+  maskNonDismissalWicketPhrases,
   normalizeBroadcastLeadIn,
   sanitizeLiveErrorMessage,
   validateLiveCommentaryTranscript,
@@ -497,6 +500,80 @@ describe("Gemini Live delivery context and grounding validation", () => {
       valid: true,
       text: "Wicket — Mitchell Starc bowls Rohit Sharma for 4, leaving India 4/1.",
     });
+  });
+
+  it("allows harmless non-dismissal wicket phrases on singles while strictly rejecting real false wicket claims", () => {
+    const singleCtx = buildGeminiLiveDeliveryContext(
+      makeBall({ runs: 1, totalRuns: 1, batter: "Yashasvi Jaiswal", bowler: "Pat Cummins" }),
+    );
+    const validPhrases = [
+      "Pushed to mid-wicket for a single.",
+      "A quiet single deflected near the wicket-keeper.",
+      "Comes around the wicket and Jaiswal takes a single.",
+      "Bowls from over the wicket, worked away for one.",
+      "India add a single without losing a wicket.",
+      "Good length on the wicket, pushed into the gap for one.",
+      "Calm single, no wicket lost.",
+      "Jaiswal rotates the strike between the wickets.",
+      "Defends carefully, keeping his wicket intact for a quick single.",
+    ];
+    for (const phrase of validPhrases) {
+      expect(validateLiveCommentaryTranscript(phrase, singleCtx)).toEqual({
+        valid: true,
+        text: phrase,
+      });
+    }
+    expect(maskNonDismissalWicketPhrases("hit wicket")).toContain("hit wicket");
+
+    // False dismissal claims on non-wicket balls MUST remain rejected even alongside safe phrases.
+    const rejectedPhrases = [
+      "Wicket! Mitchell Starc beats Rohit Sharma.",
+      "Starc takes a wicket as Rohit Sharma departs.",
+      "Mid-wicket takes the catch, what a wicket!",
+      "Over the wicket and Rohit Sharma is out!",
+      "No wicket lost, wait — hit wicket!",
+      "Rohit Sharma hits the wicket!",
+      "Clean bowled by Pat Cummins.",
+    ];
+    for (const phrase of rejectedPhrases) {
+      expect(validateLiveCommentaryTranscript(phrase, singleCtx)).toMatchObject({
+        valid: false,
+        reason: "unsupported_wicket_claim",
+      });
+    }
+
+    // Legitimate wicket commentary on an actual wicket ball passes cleanly.
+    const wicketCtx = buildGeminiLiveDeliveryContext(
+      makeBall({ wicket: true, dismissalType: "BOWLED", dismissedBatter: "Rohit Sharma" }),
+    );
+    expect(
+      validateLiveCommentaryTranscript(
+        "Wicket — Pat Cummins bowls Rohit Sharma cleanly.",
+        wicketCtx,
+      ).valid,
+    ).toBe(true);
+  });
+
+  it("deduplicates exact full-sentence repeats concatenated without a space", () => {
+    const doubleCtx = buildGeminiLiveDeliveryContext(
+      makeBall({ runs: 2, totalRuns: 2, batter: "Yashasvi Jaiswal", bowler: "Pat Cummins" }),
+      {
+        scoreAfterDelivery: { runs: 101, wickets: 0, overs: "7.5" },
+        wicketsAfterDelivery: 0,
+        batterTotalRuns: 40,
+        bowlerFigures: { overs: "1.5", runsConceded: 14, wickets: 0 },
+      },
+    );
+    const repeatedNoSpace =
+      "Yashasvi Jaiswal takes a double, moving to 40 as India reaches 101 for no loss.Yashasvi Jaiswal takes a double, moving to 40 as India reaches 101 for no loss.";
+    expect(validateLiveCommentaryTranscript(repeatedNoSpace, doubleCtx)).toEqual({
+      valid: true,
+      text: "Yashasvi Jaiswal takes a double, moving to 40 as India reaches 101 for no loss.",
+    });
+
+    // Non-identical sentences concatenated without a space remain untouched.
+    const different = "First sentence here.Second sentence here.";
+    expect(dedupeExactTrailingPhrase(different)).toBe(different);
   });
 
   it("redacts API keys and bearer tokens from error messages", () => {
@@ -1761,6 +1838,174 @@ describe("CommentaryWorker + GeminiLiveSessionPool DB integration", () => {
     expect(r2.generated).toBe(1);
     expect(savedSeqs).toEqual([2]);
     expect(sockets.reduce((sum, s) => sum + s.clientTurns.length, 0)).toBe(turnsBeforeFlush);
+
+    await worker.stop();
+  });
+
+  it("batches commentary persistence atomically in one transaction and reports accurate backlog snapshot", async () => {
+    const b1 = await appendNextBall(prisma, { matchId: "demo", autoLoop: true, rng: () => 0.1 });
+    const b2 = await appendNextBall(prisma, { matchId: "demo", autoLoop: true, rng: () => 0.4 });
+    const b3 = await appendNextBall(prisma, { matchId: "demo", autoLoop: true, rng: () => 0.7 });
+
+    const before = await getCommentaryBacklogSnapshot(prisma, "demo");
+    expect(before).toMatchObject({
+      queueDepth: 3,
+      oldestPendingSeq: b1.ball.seq,
+      newestSimulatorSeq: b3.ball.seq,
+      newestCommentarySeq: null,
+    });
+
+    // Out-of-order inputs + duplicate ballId must persist strictly in ascending seq order with zero duplicates.
+    const saved = await saveBallCommentaries(prisma, [
+      { ballId: b3.ball.id, commentary: "Commentary for ball three." },
+      { ballId: b1.ball.id, commentary: "Commentary for ball one." },
+      { ballId: b2.ball.id, commentary: "Commentary for ball two." },
+      { ballId: b1.ball.id, commentary: "Duplicate ignored." },
+    ]);
+    expect(saved.map((s) => s.seq)).toEqual([b1.ball.seq, b2.ball.seq, b3.ball.seq]);
+
+    const outbox = await prisma.outboxEvent.findMany({
+      where: { eventType: "COMMENTARY_UPDATED" },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(outbox).toHaveLength(3);
+    expect(outbox.map((o) => (o.payload as { seq: number }).seq)).toEqual([
+      b1.ball.seq,
+      b2.ball.seq,
+      b3.ball.seq,
+    ]);
+
+    // Second call for already-saved balls is an idempotent no-op.
+    expect(
+      await saveBallCommentaries(prisma, [
+        { ballId: b1.ball.id, commentary: "Again ignored." },
+        { ballId: b2.ball.id, commentary: "Again ignored." },
+      ]),
+    ).toEqual([]);
+
+    const after = await getCommentaryBacklogSnapshot(prisma, "demo");
+    expect(after).toMatchObject({
+      queueDepth: 0,
+      oldestPendingSeq: null,
+      newestSimulatorSeq: b3.ball.seq,
+      newestCommentarySeq: b3.ball.seq,
+    });
+  });
+
+  it("keeps all 3 Live sessions continuously fed without stop-and-wait barrier and tracks structured metrics", async () => {
+    const balls = [];
+    for (let i = 0; i < 5; i += 1) {
+      balls.push(
+        await appendNextBall(prisma, {
+          matchId: "demo",
+          autoLoop: true,
+          draft: {
+            runs: i === 2 ? 1 : 0,
+            wideRuns: 0,
+            noBallRuns: 0,
+            byeRuns: 0,
+            legByeRuns: 0,
+            penaltyRuns: 0,
+            wicket: false,
+            dismissalType: null,
+            dismissedBatter: null,
+          },
+        }),
+      );
+    }
+
+    const sockets: MockLiveSocket[] = [];
+    const pool = new GeminiLiveSessionPool({
+      apiKey: "test-secret-key",
+      poolSize: 3,
+      createSocket: (url) => {
+        const s = new MockLiveSocket(url);
+        sockets.push(s);
+        queueMicrotask(() => {
+          s.emitOpen();
+          queueMicrotask(() => s.emitMessage({ setupComplete: {} }));
+        });
+        return s;
+      },
+    });
+
+    const savedSeqs: number[] = [];
+    const worker = new CommentaryWorker({
+      prisma,
+      livePool: pool,
+      pollIntervalMs: 500,
+      batchSize: 3,
+      retryBaseMs: 200,
+      onCommentarySaved: (saved) => savedSeqs.push(saved.seq),
+    });
+    for (const b of balls) {
+      worker.recordSimulatorBall(b.ball.seq);
+    }
+
+    const findSocketForBall = (ballNum: number) =>
+      sockets.find((s) =>
+        s.clientTurns.length > 0 &&
+        JSON.stringify(s.clientTurns[s.clientTurns.length - 1]).includes(
+          `\\"ballNumber\\":${ballNum}`,
+        ),
+      );
+
+    worker.start();
+    await waitFor(() => sockets.length === 3 && sockets.every((s) => s.clientTurns.length === 1));
+
+    // Complete ball 2 and ball 3 while keeping ball 1 SLOW (in flight)!
+    // In continuous pipeline mode, slots 2 and 3 MUST immediately pick up balls 4 and 5
+    // WITHOUT waiting for ball 1 to finish.
+    findSocketForBall(2)!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Solid dot ball on the second delivery." },
+        turnComplete: true,
+      },
+    });
+    findSocketForBall(3)!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Pushed to mid-wicket for a single." },
+        turnComplete: true,
+      },
+    });
+
+    await waitFor(() => Boolean(findSocketForBall(4)) && Boolean(findSocketForBall(5)));
+
+    // Now finish balls 4, 5, and finally slow ball 1.
+    findSocketForBall(4)!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Quiet defense on delivery four." },
+        turnComplete: true,
+      },
+    });
+    findSocketForBall(5)!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Dot ball to finish the burst." },
+        turnComplete: true,
+      },
+    });
+    findSocketForBall(1)!.emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Opening dot ball finally completes." },
+        turnComplete: true,
+      },
+    });
+
+    await waitFor(() => savedSeqs.length === 5, 3000);
+    expect(savedSeqs).toEqual([1, 2, 3, 4, 5]);
+
+    const m = worker.metrics;
+    expect(m.totalGenerated).toBe(5);
+    expect(m.totalSaved).toBe(5);
+    expect(m.totalFailed).toBe(0);
+    expect(m.commentaryPerMin).toBeGreaterThan(0);
+    expect(m.simulatorPerMin).toBeGreaterThan(0);
+    expect(m.avgGenerationMs).not.toBeNull();
+    expect(m.avgPersistMs).not.toBeNull();
+    expect(m.newestCommentarySeq).toBe(5);
+    expect(m.newestSimulatorSeq).toBe(5);
+    expect(m.backlogLagSeqs).toBe(0);
+    expect(m.pool?.poolSize).toBe(3);
 
     await worker.stop();
   });
