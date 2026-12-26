@@ -1,7 +1,7 @@
 // Minimal zero-dependency service worker for Krikbuzz Live offline app shell.
 // NEVER caches /api/* requests or WebSocket upgrades.
-const CACHE_NAME = "krikbuzz-shell-v1";
-const APP_SHELL_URLS = ["/", "/manifest.webmanifest", "/favicon.svg"];
+const CACHE_NAME = "krikbuzz-shell-v2";
+const APP_SHELL_URLS = ["/", "/manifest.webmanifest", "/favicon.svg", "/icon-192.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

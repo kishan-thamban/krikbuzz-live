@@ -1368,4 +1368,111 @@ describe("MatchPage via App", () => {
     expect(useAuthStore.getState().authModalMode).toBe("login");
     expect(loginTab).toHaveFocus();
   });
+
+  it("wires unique aria-controls and role=tabpanel relationships across MatchPage tabs", async () => {
+    window.history.pushState({}, "", "/matches/demo");
+    vi.spyOn(api, "getMatch").mockResolvedValue({ match: sampleMatch });
+    vi.spyOn(api, "getBalls").mockResolvedValue({ balls: sampleBalls });
+    vi.spyOn(api, "getChatHistory").mockResolvedValue({ messages: [] });
+    vi.spyOn(api, "getCapabilities").mockResolvedValue({
+      chatModeration: false,
+      askMatch: false,
+      commentary: false,
+      wicketPush: false,
+    });
+    vi.spyOn(api, "getLeaderboard").mockResolvedValue({
+      matchId: "demo",
+      cycle: null,
+      leaderboard: [],
+    });
+
+    // Helper to stub matchMedia for mobile (<1024px) vs desktop (>=1024px)
+    const stubViewport = (desktop: boolean) => {
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        configurable: true,
+        value: vi.fn().mockImplementation((query: string) => ({
+          matches: desktop && query.includes("1024px"),
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+          onchange: null,
+        })),
+      });
+    };
+
+    // 1) Mobile mode (<1024px): ALL 4 mobile tabs map to role="tabpanel"
+    stubViewport(false);
+    const { unmount } = render(<App />);
+    expect(await screen.findByText("10/0")).toBeInTheDocument();
+
+    const allMobileModeTabs = screen.getAllByRole("tab");
+    const ids = new Set<string>();
+    for (const tab of allMobileModeTabs) {
+      expect(tab.id.length).toBeGreaterThan(0);
+      expect(ids.has(tab.id)).toBe(false);
+      ids.add(tab.id);
+      const controls = tab.getAttribute("aria-controls");
+      expect(controls).toBeTruthy();
+      const panel = document.getElementById(controls!);
+      expect(panel).not.toBeNull();
+      expect(panel?.getAttribute("role"), `${tab.id} -> ${controls}`).toBe("tabpanel");
+    }
+
+    const mobileList = screen.getByRole("tablist", { name: "Match sections" });
+    const mobileTabs = Array.from(mobileList.querySelectorAll('[role="tab"]')) as HTMLElement[];
+    expect(mobileTabs.map((t) => t.id)).toEqual([
+      "match-mobile-tab-live",
+      "match-mobile-tab-predict",
+      "match-mobile-tab-chat",
+      "match-mobile-tab-ask",
+    ]);
+    expect(mobileTabs[0]).toHaveAttribute("aria-selected", "true");
+    mobileTabs[0]!.focus();
+    fireEvent.keyDown(mobileTabs[0]!, { key: "ArrowRight" });
+    expect(mobileTabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(mobileTabs[1]).toHaveFocus();
+    const predictPanel = document.getElementById("match-panel-predict");
+    expect(predictPanel?.getAttribute("role")).toBe("tabpanel");
+    expect(predictPanel?.getAttribute("aria-labelledby")).toBe("match-mobile-tab-predict");
+
+    const panelIds = ["match-panel-live", "match-panel-predict", "match-panel-chat", "match-panel-ask"];
+    for (const pid of panelIds) {
+      expect(document.querySelectorAll(`#${pid}`)).toHaveLength(1);
+    }
+
+    const railList = screen.getByRole("tablist", { name: "Fan panels" });
+    const railTabs = Array.from(railList.querySelectorAll('[role="tab"]')) as HTMLElement[];
+    expect(railTabs.map((t) => t.id)).toEqual([
+      "match-rail-tab-predict",
+      "match-rail-tab-chat",
+      "match-rail-tab-ask",
+    ]);
+    expect(railTabs.map((t) => t.getAttribute("aria-controls"))).toEqual([
+      "match-panel-predict",
+      "match-panel-chat",
+      "match-panel-ask",
+    ]);
+    expect(railTabs[0]).toHaveAttribute("aria-selected", "true");
+    unmount();
+
+    // 2) Desktop mode (>=1024px): rail panels point aria-labelledby to desktop rail tabs,
+    //    and the always-visible live broadcast column omits role="tabpanel".
+    stubViewport(true);
+    render(<App />);
+    expect(await screen.findByText("10/0")).toBeInTheDocument();
+    expect(document.getElementById("match-panel-live")?.getAttribute("role")).toBeNull();
+    expect(document.getElementById("match-panel-predict")?.getAttribute("aria-labelledby")).toBe(
+      "match-rail-tab-predict",
+    );
+    expect(document.getElementById("match-panel-chat")?.getAttribute("aria-labelledby")).toBe(
+      "match-rail-tab-chat",
+    );
+    expect(document.getElementById("match-panel-ask")?.getAttribute("aria-labelledby")).toBe(
+      "match-rail-tab-ask",
+    );
+  });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { AlertCircle, ArrowLeft, RefreshCw, WifiOff } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import type { CapabilitiesResponse } from "@krikbuzz/shared";
@@ -28,6 +28,30 @@ export function MatchPage() {
   return <MatchView key={id} id={id} />;
 }
 
+function subscribeMediaQuery(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => undefined;
+  }
+  const mql = window.matchMedia("(min-width: 1024px)");
+  mql.addEventListener("change", onStoreChange);
+  return () => mql.removeEventListener("change", onStoreChange);
+}
+
+function getIsDesktopSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(min-width: 1024px)").matches;
+}
+
+function useIsDesktop(): boolean {
+  return useSyncExternalStore(
+    subscribeMediaQuery,
+    getIsDesktopSnapshot,
+    () => false,
+  );
+}
+
 function MatchView({ id }: { id: string }) {
   const {
     matchMeta,
@@ -42,9 +66,22 @@ function MatchView({ id }: { id: string }) {
 
   const [mobileTab, setMobileTab] = useState<MobileTab>("live");
   const [railTab, setRailTab] = useState<DesktopRailTab>("predict");
+  const isDesktop = useIsDesktop();
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
   const mobileTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const railTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const selectMobileTab = (key: MobileTab) => {
+    setMobileTab(key);
+    if (key !== "live") {
+      setRailTab(key);
+    }
+  };
+
+  const selectRailTab = (key: DesktopRailTab) => {
+    setRailTab(key);
+    setMobileTab(key);
+  };
 
   // Persist last successfully loaded live scorecard for offline viewing (never shown as live).
   useEffect(() => {
@@ -235,6 +272,7 @@ function MatchView({ id }: { id: string }) {
             {mobileTabs.map(([key, label], idx) => (
               <button
                 key={key}
+                id={`match-mobile-tab-${key}`}
                 ref={(el) => {
                   mobileTabRefs.current[idx] = el;
                 }}
@@ -242,14 +280,15 @@ function MatchView({ id }: { id: string }) {
                 role="tab"
                 tabIndex={mobileTab === key ? 0 : -1}
                 aria-selected={mobileTab === key}
-                onClick={() => setMobileTab(key)}
+                aria-controls={`match-panel-${key}`}
+                onClick={() => selectMobileTab(key)}
                 onKeyDown={(e) =>
                   handleRovingTabKeyDown(
                     e,
                     mobileTabs,
                     idx,
                     mobileTabRefs.current,
-                    setMobileTab,
+                    selectMobileTab,
                   )
                 }
                 className={`kb-pill-tab min-h-[40px] w-full px-1 text-xs ${
@@ -264,6 +303,9 @@ function MatchView({ id }: { id: string }) {
           <div className="grid gap-5 lg:grid-cols-12">
             {/* Primary broadcast column */}
             <div
+              id="match-panel-live"
+              role={isDesktop ? undefined : "tabpanel"}
+              aria-labelledby={isDesktop ? undefined : "match-mobile-tab-live"}
               className={`min-w-0 space-y-5 lg:col-span-8 ${
                 mobileTab === "live" ? "block" : "hidden lg:block"
               }`}
@@ -300,6 +342,7 @@ function MatchView({ id }: { id: string }) {
                 {railTabs.map(([key, label], idx) => (
                   <button
                     key={key}
+                    id={`match-rail-tab-${key}`}
                     ref={(el) => {
                       railTabRefs.current[idx] = el;
                     }}
@@ -307,14 +350,15 @@ function MatchView({ id }: { id: string }) {
                     role="tab"
                     tabIndex={railTab === key ? 0 : -1}
                     aria-selected={railTab === key}
-                    onClick={() => setRailTab(key)}
+                    aria-controls={`match-panel-${key}`}
+                    onClick={() => selectRailTab(key)}
                     onKeyDown={(e) =>
                       handleRovingTabKeyDown(
                         e,
                         railTabs,
                         idx,
                         railTabRefs.current,
-                        setRailTab,
+                        selectRailTab,
                       )
                     }
                     className={`kb-pill-tab min-h-[38px] w-full px-2 text-xs ${
@@ -327,6 +371,11 @@ function MatchView({ id }: { id: string }) {
               </div>
 
               <div
+                id="match-panel-predict"
+                role="tabpanel"
+                aria-labelledby={
+                  isDesktop ? "match-rail-tab-predict" : "match-mobile-tab-predict"
+                }
                 className={
                   mobileTab === "predict"
                     ? "block"
@@ -346,6 +395,11 @@ function MatchView({ id }: { id: string }) {
               </div>
 
               <div
+                id="match-panel-chat"
+                role="tabpanel"
+                aria-labelledby={
+                  isDesktop ? "match-rail-tab-chat" : "match-mobile-tab-chat"
+                }
                 className={
                   mobileTab === "chat"
                     ? "block"
@@ -363,6 +417,11 @@ function MatchView({ id }: { id: string }) {
               </div>
 
               <div
+                id="match-panel-ask"
+                role="tabpanel"
+                aria-labelledby={
+                  isDesktop ? "match-rail-tab-ask" : "match-mobile-tab-ask"
+                }
                 className={
                   mobileTab === "ask"
                     ? "block"
