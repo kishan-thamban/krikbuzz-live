@@ -60,9 +60,15 @@ export {
 } from "./commentary.js";
 export {
   buildAskMatchContext,
+  buildInningsSummaryContext,
   type AskMatchContext,
   type BatterFigures,
   type BowlerFigures,
+  type BuildInningsSummaryContextOptions,
+  type InningsPartnership,
+  type InningsPhaseSummary,
+  type InningsSummaryFacts,
+  type InningsTurningPoint,
   type RecentDeliverySummary,
 } from "./matchContext.js";
 export {

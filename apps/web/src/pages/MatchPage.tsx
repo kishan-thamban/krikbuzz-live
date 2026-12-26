@@ -312,6 +312,7 @@ function MatchView({ id }: { id: string }) {
             >
               <MatchFigures
                 key={displayDerived.activeCycle}
+                matchId={displayMatch.id}
                 balls={displayBalls}
                 cycle={displayDerived.activeCycle}
                 innings={displayDerived.state.innings}
@@ -319,6 +320,8 @@ function MatchView({ id }: { id: string }) {
                 innings2Score={displayDerived.state.innings2}
                 striker={displayDerived.state.striker}
                 nonStriker={displayDerived.state.nonStriker}
+                matchCompleted={displayDerived.state.isCycleComplete}
+                aiSummaryEnabled={capabilities?.askMatch}
               />
               <BallFeed
                 balls={displayBalls}

@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import type { BallEvent, Innings, InningsScore } from "@krikbuzz/shared";
 import { computeInningsFigures } from "../lib/matchState.ts";
+import { InningsSummaryCard } from "./InningsSummaryCard.tsx";
 
 function formatExtrasDetail(extras: InningsScore["extras"]): string | null {
   const parts: string[] = [];
@@ -18,6 +19,7 @@ function formatDismissalShort(type: string | null): string {
 }
 
 export function MatchFigures({
+  matchId,
   balls,
   cycle,
   innings,
@@ -25,7 +27,10 @@ export function MatchFigures({
   innings2Score,
   striker,
   nonStriker,
+  matchCompleted,
+  aiSummaryEnabled,
 }: {
+  matchId?: string;
   balls: readonly BallEvent[];
   cycle: number;
   innings: Innings;
@@ -33,6 +38,8 @@ export function MatchFigures({
   innings2Score?: InningsScore;
   striker?: string;
   nonStriker?: string;
+  matchCompleted?: boolean;
+  aiSummaryEnabled?: boolean;
 }) {
   const hasInnings2Balls = balls.some((b) => b.cycle === cycle && b.innings === 2);
   const [selectedInnings, setSelectedInnings] = useState<Innings | null>(null);
@@ -180,6 +187,16 @@ export function MatchFigures({
             </dd>
           </div>
         </dl>
+
+        <InningsSummaryCard
+          matchId={matchId}
+          cycle={cycle}
+          innings={viewInnings}
+          completed={
+            (viewInnings === 1 && hasInnings2Balls) || Boolean(matchCompleted)
+          }
+          aiEnabled={aiSummaryEnabled}
+        />
 
         <div className="grid gap-4 md:grid-cols-2">
         {/* Batting table */}

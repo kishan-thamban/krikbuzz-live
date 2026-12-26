@@ -67,11 +67,12 @@ Bearer token header: `Authorization: Bearer <token>`. Verified against authorita
 | `GET /api/matches/:id/chat` | Public | `?limit=<1..100>` (default `50`) | `{ messages: ChatMessageView[] }` | `200`, `400`, `404`. Approved messages only |
 | `POST /api/matches/:id/chat` | Bearer `fan` | `{ text (trimmed, 1–500) }` | `{ message: ChatMessageView }` | `201`, `400`, `401`, `403`, `404`, `422` `MODERATION_BLOCKED` (never persisted/broadcast), `429` **5 messages / 10 seconds / user** (`Retry-After`), `503` unconfigured / quota / Redis / provider outage (fail closed, propagates bounded upstream `429 Retry-After`) |
 
-### Ask the Match
+### Ask the Match & AI Innings Summary
 
-| Method & Path | Auth | Request Body | Response | Status Codes & Rate Limits |
+| Method & Path | Auth | Request Body / Query | Response | Status Codes & Rate Limits |
 |---|---|---|---|---|
 | `POST /api/matches/:id/ask` | Public | `{ question (trimmed, 1–500) }` | `{ answer: string }` | `200`, `400`, `404`, `429` per-IP (`10/60s`), shared RPM (`12/60s`), shared daily (`450`), or Ask daily (`200`), `503` unconfigured / Redis down / provider error (propagates bounded upstream `429 Retry-After`) |
+| `GET /api/matches/:id/innings-summary` | Public | `?innings=<1\|2>&cycle=<int>=1` (`cycle` defaults to active cycle) | `{ matchId, cycle, innings, status: "ready" \| "in_progress" \| "insufficient_data" \| "fallback", source: "ai" \| "deterministic", cached, generatedAt, reason?, summary: { headline, overview, batting, bowling, turningPoints } \| null, highlights }` | `200`, `400`, `404`. Generated on demand only for completed innings; cached `24h` in Redis with singleflight deduplication; shares `LLM_RPM_LIMIT=12` / `LLM_DAILY_LIMIT=450` and degrades cleanly to deterministic `highlights` on outage/unconfigured/quota |
 
 ### Web Push Subscriptions (Optional Bonus B1)
 

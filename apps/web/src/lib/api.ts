@@ -5,6 +5,7 @@ import type {
   CapabilitiesResponse,
   Innings,
   InningsScore,
+  InningsSummaryResponse,
   LoginRequest,
   MatchSummary,
   PredictionBucket,
@@ -278,6 +279,22 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ question }),
       },
+    );
+  },
+
+  getInningsSummary(
+    matchId: string,
+    innings: Innings,
+    cycle?: number,
+    signal?: AbortSignal,
+  ): Promise<InningsSummaryResponse> {
+    const params = new URLSearchParams({ innings: String(innings) });
+    if (cycle !== undefined) {
+      params.set("cycle", String(cycle));
+    }
+    return apiRequest<InningsSummaryResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/innings-summary?${params.toString()}`,
+      signal ? { signal } : {},
     );
   },
 

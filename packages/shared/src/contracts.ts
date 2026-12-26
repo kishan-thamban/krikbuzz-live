@@ -152,6 +152,70 @@ export const askResponseSchema = z.object({
   answer: z.string().min(1),
 });
 
+export const inningsSummaryQuerySchema = z.object({
+  innings: z.coerce
+    .number()
+    .int()
+    .refine((v): v is 1 | 2 => v === 1 || v === 2, "innings must be 1 or 2"),
+  cycle: z.coerce.number().int().min(1).optional(),
+});
+
+export const inningsSummaryContentSchema = z.object({
+  headline: z.string().trim().min(1).max(140),
+  overview: z.string().trim().min(1).max(700),
+  batting: z.string().trim().min(1).max(450),
+  bowling: z.string().trim().min(1).max(450),
+  turningPoints: z.string().trim().min(1).max(450).nullable(),
+});
+
+export const inningsSummaryHighlightsSchema = z.object({
+  topScorer: z
+    .object({
+      batter: z.string().min(1),
+      runs: z.number().int().min(0),
+      balls: z.number().int().min(0),
+    })
+    .nullable(),
+  bestBowler: z
+    .object({
+      bowler: z.string().min(1),
+      wickets: z.number().int().min(0),
+      runs: z.number().int().min(0),
+      overs: z.string().min(1),
+    })
+    .nullable(),
+  totalBoundaries: z.number().int().min(0),
+  totalFours: z.number().int().min(0),
+  totalSixes: z.number().int().min(0),
+});
+
+export const inningsSummaryResponseSchema = z.object({
+  matchId: z.string().min(1),
+  cycle: z.number().int().min(1),
+  innings: z.union([z.literal(1), z.literal(2)]),
+  status: z.enum(["ready", "in_progress", "insufficient_data", "fallback"]),
+  source: z.enum(["ai", "deterministic"]),
+  cached: z.boolean(),
+  generatedAt: z.string().nullable(),
+  reason: z
+    .enum([
+      "not_completed",
+      "insufficient_data",
+      "unconfigured",
+      "rate_limited",
+      "unavailable",
+      "generation_in_progress",
+    ])
+    .optional(),
+  summary: inningsSummaryContentSchema.nullable(),
+  highlights: inningsSummaryHighlightsSchema,
+});
+
+export type InningsSummaryQuery = z.infer<typeof inningsSummaryQuerySchema>;
+export type InningsSummaryContent = z.infer<typeof inningsSummaryContentSchema>;
+export type InningsSummaryHighlights = z.infer<typeof inningsSummaryHighlightsSchema>;
+export type InningsSummaryResponse = z.infer<typeof inningsSummaryResponseSchema>;
+
 export const capabilitiesResponseSchema = z.object({
   chatModeration: z.boolean(),
   askMatch: z.boolean(),

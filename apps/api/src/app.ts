@@ -14,10 +14,12 @@ import { createAskRouter } from "./routes/ask.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createChatRouter } from "./routes/chat.js";
 import { createHealthRouter, type HealthWorkerStatus } from "./routes/health.js";
+import { createInningsSummaryRouter } from "./routes/inningsSummary.js";
 import { createMatchesRouter } from "./routes/matches.js";
 import { createPredictionsRouter } from "./routes/predictions.js";
 import { createPushRouter } from "./routes/push.js";
 import { AskMatchService } from "./services/ask.js";
+import { InningsSummaryService } from "./services/inningsSummary.js";
 import {
   createModerationProvider,
   type ModerationProvider,
@@ -30,6 +32,7 @@ export interface AppDependencies {
   llmClient?: LlmClient | null;
   moderationProvider?: ModerationProvider;
   askService?: AskMatchService;
+  inningsSummaryService?: InningsSummaryService;
   getWorkerStatus?: () => HealthWorkerStatus;
   commentaryEnabled?: boolean;
   /** Invoked on match API traffic (NOT health checks) to resume an idle-paused simulator. */
@@ -96,6 +99,19 @@ export function createApp(deps: AppDependencies): Express {
           askDailyLimit: deps.env.askRateLimit.dailyLimit,
         }),
     });
+  const inningsSummaryService =
+    deps.inningsSummaryService ??
+    new InningsSummaryService({
+      prisma: deps.prisma,
+      redis: deps.redis,
+      llm: llmClient,
+      timeoutMs: Math.max(deps.env.llm?.timeoutMs ?? 5000, 8000),
+      consumeQuota: () =>
+        consumeSharedLlmQuota(deps.redis, {
+          rpmLimit: deps.env.llmRateLimit.rpmLimit,
+          dailyLimit: deps.env.llmRateLimit.dailyLimit,
+        }),
+    });
 
   // Lightweight, secret-free capability flags so clients can honestly show
   // unconfigured/unavailable AI features upfront without waiting for a 503.
@@ -152,6 +168,7 @@ export function createApp(deps: AppDependencies): Express {
     }),
   );
   app.use(createAskRouter({ askService, redis: deps.redis, env: deps.env }));
+  app.use(createInningsSummaryRouter({ inningsSummaryService }));
   app.use(createAdminRouter({ prisma: deps.prisma, jwt }));
 
   app.use(notFoundHandler);
