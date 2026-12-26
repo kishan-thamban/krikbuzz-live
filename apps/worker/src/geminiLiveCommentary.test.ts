@@ -17,6 +17,7 @@ import {
   CommentaryPoolBusyError,
   CommentaryPoolPausedError,
   decodeMessageData,
+  dedupeExactTrailingPhrase,
   DEFAULT_GEMINI_LIVE_MODEL,
   DEFAULT_WS_FACTORY,
   describeLiveFrameType,
@@ -357,6 +358,69 @@ describe("Gemini Live delivery context and grounding validation", () => {
         scoreCtx,
       ).valid,
     ).toBe(true);
+  });
+
+  it("deterministically removes an exact duplicated trailing sentence or clause without merging distinct or fuzzy phrases", () => {
+    const fourCtx = buildGeminiLiveDeliveryContext(
+      makeBall({ runs: 4, totalRuns: 4, batter: "Rohit Sharma", bowler: "Mitchell Starc" }),
+    );
+
+    // 1) Exact duplicated trailing clause (real Stage 8.3.2 smoke observation)
+    expect(
+      validateLiveCommentaryTranscript(
+        "Rohit Sharma drives and finds the boundary, picking up four runs for India. picking up four runs for India.",
+        fourCtx,
+      ),
+    ).toEqual({
+      valid: true,
+      text: "Rohit Sharma drives and finds the boundary, picking up four runs for India.",
+    });
+
+    // 2) Exact duplicated trailing full sentence
+    expect(
+      validateLiveCommentaryTranscript(
+        "Mitchell Starc bowls a dot ball to Rohit Sharma. Mitchell Starc bowls a dot ball to Rohit Sharma.",
+        buildGeminiLiveDeliveryContext(makeBall()),
+      ),
+    ).toEqual({
+      valid: true,
+      text: "Mitchell Starc bowls a dot ball to Rohit Sharma.",
+    });
+
+    // 3) Similar but non-identical trailing phrase must NOT be deduplicated or merged
+    expect(
+      validateLiveCommentaryTranscript(
+        "Rohit Sharma drives and finds the boundary, picking up four runs for India. picking up four runs for Australia.",
+        fourCtx,
+      ),
+    ).toMatchObject({ valid: false, reason: "multiple_sentences" });
+
+    // 4) Two distinct sentences must NOT be merged
+    expect(
+      validateLiveCommentaryTranscript(
+        "Mitchell Starc runs in fast. Rohit Sharma drives for four.",
+        fourCtx,
+      ),
+    ).toMatchObject({ valid: false, reason: "multiple_sentences" });
+
+    // 5) Grounding violation inside a duplicated sentence is STILL rejected after normalization
+    const wicketNoTotal = buildGeminiLiveDeliveryContext(
+      makeBall({ wicket: true, dismissalType: "BOWLED", dismissedBatter: "Rohit Sharma" }),
+    );
+    expect(
+      validateLiveCommentaryTranscript(
+        "Mitchell Starc bowls Rohit Sharma for 0. Mitchell Starc bowls Rohit Sharma for 0.",
+        wicketNoTotal,
+      ),
+    ).toMatchObject({ valid: false, reason: "unsupported_batter_total" });
+
+    // 6) Non-clause boundary repetition (e.g. mid-phrase) stays strictly untouched
+    const midPhrase = "Great shot for India. India.";
+    expect(dedupeExactTrailingPhrase(midPhrase)).toBe(midPhrase);
+    expect(validateLiveCommentaryTranscript(midPhrase, fourCtx)).toMatchObject({
+      valid: false,
+      reason: "multiple_sentences",
+    });
   });
 
   it("redacts API keys and bearer tokens from error messages", () => {
@@ -1031,6 +1095,120 @@ describe("CommentaryWorker + GeminiLiveSessionPool DB integration", () => {
     const t3 = await worker.tick(5000);
     expect(t3.inspected).toBe(0);
 
+    await worker.stop();
+  });
+
+  it("retries a delivery rejected for unresolved multi-sentence duplication, keeps later seq buffered, and emits strictly ordered outbox once", async () => {
+    const b1 = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 0, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: false, dismissalType: null, dismissedBatter: null },
+    });
+    const b2 = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 4, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: false, dismissalType: null, dismissedBatter: null },
+    });
+    const b3 = await appendNextBall(prisma, {
+      matchId: "demo",
+      autoLoop: true,
+      draft: { runs: 0, wideRuns: 0, noBallRuns: 0, byeRuns: 0, legByeRuns: 0, penaltyRuns: 0, wicket: true, dismissalType: "BOWLED", dismissedBatter: b2.scoreboard.striker },
+    });
+
+    const sockets: MockLiveSocket[] = [];
+    const pool = new GeminiLiveSessionPool({
+      apiKey: "test-secret-key",
+      poolSize: 3,
+      createSocket: (url) => {
+        const s = new MockLiveSocket(url);
+        sockets.push(s);
+        queueMicrotask(() => {
+          s.emitOpen();
+          queueMicrotask(() => s.emitMessage({ setupComplete: {} }));
+        });
+        return s;
+      },
+    });
+
+    const savedSeqs: number[] = [];
+    const worker = new CommentaryWorker({
+      prisma,
+      livePool: pool,
+      batchSize: 5,
+      retryBaseMs: 200,
+      onCommentarySaved: (saved) => savedSeqs.push(saved.seq),
+    });
+
+    const tick1 = worker.tick(1000);
+    await waitFor(() => sockets.length === 3 && sockets.every((s) => s.clientTurns.length === 1));
+    const socketForOutcome = (outcome: string) =>
+      sockets.find((s) =>
+        JSON.stringify(s.clientTurns[0]).includes(`\\"deliveryOutcome\\":\\"${outcome}\\"`),
+      )!;
+
+    // seq=1 valid, seq=2 unresolved non-identical multiple sentences (rejected), seq=3 valid (must wait behind seq=2)
+    socketForOutcome("DOT_BALL").emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Watchful dot ball played by Rohit Sharma." },
+        turnComplete: true,
+      },
+    });
+    socketForOutcome("FOUR").emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Rohit Sharma drives hard. Four runs for India." },
+        turnComplete: true,
+      },
+    });
+    socketForOutcome("WICKET").emitMessage({
+      serverContent: {
+        outputTranscription: { text: "Wicket, Rohit Sharma is bowled by Mitchell Starc." },
+        turnComplete: true,
+      },
+    });
+
+    const s1 = await tick1;
+    expect(s1.generated).toBe(1);
+    expect(s1.failed).toBe(1);
+    expect(savedSeqs).toEqual([b1.ball.seq]);
+
+    // Before backoff elapses, seq=2 is skipped and seq=3 is NOT regenerated
+    const sBackoff = await worker.tick(1100);
+    expect(sBackoff.backoffSkipped).toBe(1);
+    expect(sBackoff.generated).toBe(0);
+
+    // Retry seq=2 returns exact duplicated trailing clause -> deterministically normalized & flushes [2, 3]
+    const sentBefore = sockets.map((s) => s.clientTurns.length);
+    const tick2 = worker.tick(1300);
+    await waitFor(() => sockets.some((s, i) => s.clientTurns.length > (sentBefore[i] ?? 0)));
+    const retrySock = sockets.find((s, i) => s.clientTurns.length > (sentBefore[i] ?? 0))!;
+    retrySock.emitMessage({
+      serverContent: {
+        outputTranscription: {
+          text: "Rohit Sharma drives and finds the boundary, picking up four runs for India. picking up four runs for India.",
+        },
+        turnComplete: true,
+      },
+    });
+
+    const s2 = await tick2;
+    expect(s2.generated).toBe(2);
+    expect(savedSeqs).toEqual([b1.ball.seq, b2.ball.seq, b3.ball.seq]);
+
+    const rows = await prisma.ball.findMany({ orderBy: { seq: "asc" } });
+    expect(rows[1]?.commentary).toBe(
+      "Rohit Sharma drives and finds the boundary, picking up four runs for India.",
+    );
+    expect(rows[2]?.commentary).toBe("Wicket, Rohit Sharma is bowled by Mitchell Starc.");
+
+    const outbox = await prisma.outboxEvent.findMany({
+      where: { eventType: "COMMENTARY_UPDATED" },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(outbox).toHaveLength(3);
+    expect(outbox.map((o) => (o.payload as { seq: number }).seq)).toEqual([1, 2, 3]);
+
+    // Subsequent poll produces zero duplicates
+    expect((await worker.tick(5000)).inspected).toBe(0);
     await worker.stop();
   });
 

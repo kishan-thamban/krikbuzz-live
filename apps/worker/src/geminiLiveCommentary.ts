@@ -176,18 +176,65 @@ function hasMultipleSentences(text: string): boolean {
 }
 
 /**
+ * Deterministically removes ONE exact duplicated trailing sentence or clause
+ * emitted by Gemini Live `outputAudioTranscription` (e.g.
+ * `"..., picking up four runs for India. picking up four runs for India."` or
+ * `"Mitchell Starc bowls a dot ball. Mitchell Starc bowls a dot ball."`).
+ * Uses strict case-insensitive equality on clause boundaries only — never fuzzy
+ * matching or broad sentence merging.
+ */
+export function dedupeExactTrailingPhrase(text: string): string {
+  // Handle exact repeated trailing sentence/clause separated by `. `, `! `, or `? `.
+  const maskedDecimals = text.replace(/(?<=\d)\.(?=\d)/g, "_");
+  const lastBoundary = Math.max(
+    maskedDecimals.lastIndexOf(". "),
+    maskedDecimals.lastIndexOf("! "),
+    maskedDecimals.lastIndexOf("? "),
+  );
+
+  if (lastBoundary >= 0) {
+    const before = text.slice(0, lastBoundary).trimEnd();
+    const punct = text[lastBoundary]!;
+    const trailingRaw = text.slice(lastBoundary + 2).trim();
+    const trailingBody = trailingRaw.replace(/[.!?]+$/, "").trim();
+
+    if (trailingBody.length >= 6 && trailingBody.includes(" ")) {
+      const beforeLower = before.toLowerCase();
+      const trailingLower = trailingBody.toLowerCase();
+
+      if (beforeLower === trailingLower) {
+        return `${before}${punct}`;
+      }
+
+      if (beforeLower.endsWith(trailingLower)) {
+        const prefixBeforeRepeat = before.slice(0, before.length - trailingBody.length);
+        // Require a real clause boundary before the repeated trailing phrase.
+        if (/(?:[,;:\u2013\u2014-]\s*)$/.test(prefixBeforeRepeat)) {
+          return `${before}${punct}`;
+        }
+      }
+    }
+  }
+
+  return text;
+}
+
+/**
  * Validates a Gemini Live transcript before persistence or publication.
- * Rejects invalid, multi-sentence, metadata-prefixed, overlong, or clearly
- * ungrounded outputs rather than silently publishing or truncating them.
+ * Deterministically removes an exact duplicated trailing sentence or clause,
+ * then runs all structural and grounding checks. Rejects invalid, ambiguous
+ * multi-sentence, metadata-prefixed, overlong, or clearly ungrounded outputs.
  */
 export function validateLiveCommentaryTranscript(
   raw: string,
   context: GeminiLiveDeliveryContext,
 ): ValidationResult {
-  const collapsed = raw.replace(/\s+/g, " ").trim().replace(/^["'`]+|["'`]+$/g, "").trim();
-  if (collapsed.length === 0) {
+  const rawCollapsed = raw.replace(/\s+/g, " ").trim().replace(/^["'`]+|["'`]+$/g, "").trim();
+  if (rawCollapsed.length === 0) {
     return { valid: false, text: null, reason: "empty_transcript" };
   }
+
+  const collapsed = dedupeExactTrailingPhrase(rawCollapsed);
 
   if (collapsed.length > MAX_COMMENTARY_LENGTH) {
     return { valid: false, text: null, reason: "exceeds_max_length" };
