@@ -5,6 +5,7 @@ import type { CapabilitiesResponse } from "@krikbuzz/shared";
 import { AskMatchPanel } from "../components/AskMatchPanel.tsx";
 import { BallFeed } from "../components/BallFeed.tsx";
 import { ChatPanel } from "../components/ChatPanel.tsx";
+import { InningsHistoryPanel } from "../components/InningsHistoryPanel.tsx";
 import { MatchFigures } from "../components/MatchFigures.tsx";
 import { PredictionsPanel } from "../components/PredictionsPanel.tsx";
 import { ScoreboardHeader } from "../components/ScoreboardHeader.tsx";
@@ -323,6 +324,13 @@ function MatchView({ id }: { id: string }) {
                 matchCompleted={displayDerived.state.isCycleComplete}
                 aiSummaryEnabled={capabilities?.askMatch}
               />
+              {!showingOfflineSnapshot && (
+                <InningsHistoryPanel
+                  matchId={displayMatch.id}
+                  activeCycle={displayDerived.activeCycle}
+                  currentInnings={displayDerived.state.innings}
+                />
+              )}
               <BallFeed
                 balls={displayBalls}
                 loading={false}

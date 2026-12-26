@@ -189,6 +189,59 @@ export const inningsSummaryHighlightsSchema = z.object({
   totalSixes: z.number().int().min(0),
 });
 
+export const inningsSummaryScorecardSchema = z.object({
+  battingTeam: z.string().min(1),
+  bowlingTeam: z.string().min(1),
+  runs: z.number().int().min(0),
+  wickets: z.number().int().min(0),
+  overs: z.string().min(1),
+  runRate: z.number().min(0),
+  extras: z.number().int().min(0),
+  target: z.number().int().min(1).nullable(),
+  chaseOutcome: z.string().nullable(),
+  battingFigures: z.array(
+    z.object({
+      batter: z.string().min(1),
+      runs: z.number().int().min(0),
+      ballsFaced: z.number().int().min(0),
+      fours: z.number().int().min(0),
+      sixes: z.number().int().min(0),
+      dismissed: z.boolean(),
+      dismissalType: z.string().nullable(),
+    }),
+  ),
+  bowlingFigures: z.array(
+    z.object({
+      bowler: z.string().min(1),
+      overs: z.string().min(1),
+      runsConceded: z.number().int().min(0),
+      wickets: z.number().int().min(0),
+      economy: z.number().min(0),
+    }),
+  ),
+  topPartnerships: z.array(
+    z.object({
+      wicketNumber: z.number().int().min(1),
+      runs: z.number().int().min(0),
+      legalBalls: z.number().int().min(0),
+      overs: z.string().min(1),
+      battersInvolved: z.array(z.string()),
+      broken: z.boolean(),
+      dismissedBatter: z.string().nullable(),
+      brokenAtOver: z.string().nullable(),
+      bowler: z.string().nullable(),
+    }),
+  ),
+  turningPoints: z.array(
+    z.object({
+      type: z.enum(["wicket", "big_over"]),
+      over: z.string().min(1),
+      description: z.string().min(1),
+      scoreAfter: z.string().min(1),
+    }),
+  ),
+});
+
 export const inningsSummaryResponseSchema = z.object({
   matchId: z.string().min(1),
   cycle: z.number().int().min(1),
@@ -196,6 +249,7 @@ export const inningsSummaryResponseSchema = z.object({
   status: z.enum(["ready", "in_progress", "insufficient_data", "fallback"]),
   source: z.enum(["ai", "deterministic"]),
   cached: z.boolean(),
+  persisted: z.boolean().optional(),
   generatedAt: z.string().nullable(),
   reason: z
     .enum([
@@ -209,12 +263,45 @@ export const inningsSummaryResponseSchema = z.object({
     .optional(),
   summary: inningsSummaryContentSchema.nullable(),
   highlights: inningsSummaryHighlightsSchema,
+  scorecard: inningsSummaryScorecardSchema.optional(),
+});
+
+export const inningsHistoryQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(40),
+});
+
+export const inningsHistoryEntrySchema = z.object({
+  matchId: z.string().min(1),
+  cycle: z.number().int().min(1),
+  innings: z.union([z.literal(1), z.literal(2)]),
+  battingTeam: z.string().nullable(),
+  bowlingTeam: z.string().nullable(),
+  deliveries: z.number().int().min(0),
+  runs: z.number().int().min(0),
+  wickets: z.number().int().min(0),
+  legalBalls: z.number().int().min(0),
+  overs: z.string().min(1),
+  completed: z.boolean(),
+  status: z.enum(["completed_with_summary", "completed_no_summary", "in_progress"]),
+  hasSummary: z.boolean(),
+  summarySource: z.enum(["ai"]).nullable(),
+  generatedAt: z.string().nullable(),
+});
+
+export const inningsHistoryResponseSchema = z.object({
+  matchId: z.string().min(1),
+  activeCycle: z.number().int().min(1),
+  entries: z.array(inningsHistoryEntrySchema),
 });
 
 export type InningsSummaryQuery = z.infer<typeof inningsSummaryQuerySchema>;
 export type InningsSummaryContent = z.infer<typeof inningsSummaryContentSchema>;
 export type InningsSummaryHighlights = z.infer<typeof inningsSummaryHighlightsSchema>;
+export type InningsSummaryScorecard = z.infer<typeof inningsSummaryScorecardSchema>;
 export type InningsSummaryResponse = z.infer<typeof inningsSummaryResponseSchema>;
+export type InningsHistoryQuery = z.infer<typeof inningsHistoryQuerySchema>;
+export type InningsHistoryEntry = z.infer<typeof inningsHistoryEntrySchema>;
+export type InningsHistoryResponse = z.infer<typeof inningsHistoryResponseSchema>;
 
 export const capabilitiesResponseSchema = z.object({
   chatModeration: z.boolean(),

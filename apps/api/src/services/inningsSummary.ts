@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
 import {
   buildInningsSummaryContext,
+  getSavedInningsSummary,
+  listMatchInningsHistory,
+  saveInningsSummaryIfAbsent,
   type InningsSummaryFacts,
   type PrismaClient,
 } from "@krikbuzz/db";
 import {
   inningsSummaryContentSchema,
+  type InningsHistoryResponse,
   type InningsSummaryContent,
   type InningsSummaryResponse,
+  type InningsSummaryScorecard,
   type LlmClient,
 } from "@krikbuzz/shared";
 import type { Redis } from "ioredis";
@@ -72,11 +77,47 @@ function isRedisReady(redis: Redis): boolean {
   return status !== "end" && status !== "close";
 }
 
+function buildScorecardSnapshot(
+  facts: InningsSummaryFacts,
+): InningsSummaryScorecard | undefined {
+  if (facts.deliveriesCount === 0) return undefined;
+  return {
+    battingTeam: facts.battingTeam,
+    bowlingTeam: facts.bowlingTeam,
+    runs: facts.score.runs,
+    wickets: facts.score.wickets,
+    overs: facts.score.overs,
+    runRate: facts.score.runRate,
+    extras: facts.score.extras.total,
+    target: facts.target,
+    chaseOutcome: facts.chaseOutcome,
+    battingFigures: facts.battingFigures.map((b) => ({
+      batter: b.batter,
+      runs: b.runs,
+      ballsFaced: b.ballsFaced,
+      fours: b.fours,
+      sixes: b.sixes,
+      dismissed: b.dismissed,
+      dismissalType: b.dismissalType,
+    })),
+    bowlingFigures: facts.bowlingFigures.map((bw) => ({
+      bowler: bw.bowler,
+      overs: bw.overs,
+      runsConceded: bw.runsConceded,
+      wickets: bw.wickets,
+      economy: bw.economy,
+    })),
+    topPartnerships: facts.topPartnerships,
+    turningPoints: facts.turningPoints,
+  };
+}
+
 function makeBaseFallback(
   facts: InningsSummaryFacts,
   reason: NonNullable<InningsSummaryResponse["reason"]>,
   status: InningsSummaryResponse["status"] = "fallback",
 ): InningsSummaryResponse {
+  const scorecard = buildScorecardSnapshot(facts);
   return {
     matchId: facts.matchId,
     cycle: facts.cycle,
@@ -84,19 +125,43 @@ function makeBaseFallback(
     status,
     source: "deterministic",
     cached: false,
+    persisted: false,
     generatedAt: null,
     reason,
     summary: null,
     highlights: facts.highlights,
+    ...(scorecard ? { scorecard } : {}),
+  };
+}
+
+function makeReadyResponse(
+  facts: InningsSummaryFacts,
+  record: CachedSummaryRecord,
+  flags: { cached: boolean; persisted: boolean },
+): InningsSummaryResponse {
+  const scorecard = buildScorecardSnapshot(facts);
+  return {
+    matchId: facts.matchId,
+    cycle: facts.cycle,
+    innings: facts.innings,
+    status: "ready",
+    source: "ai",
+    cached: flags.cached,
+    persisted: flags.persisted,
+    generatedAt: record.generatedAt,
+    summary: record.summary,
+    highlights: facts.highlights,
+    ...(scorecard ? { scorecard } : {}),
   };
 }
 
 /**
- * Cached, singleflight AI innings summary service.
- * - Generates recaps on demand ONLY for completed innings with sufficient data.
- * - Caches completed recaps in Redis keyed by `(matchId, cycle, innings)` (no DB migration).
- * - Deduplicates concurrent requests per process (in-flight map) and across instances (Redis lock).
- * - Shares existing API-side LLM RPM/RPD quotas and degrades gracefully to deterministic highlights.
+ * Persistent + cached singleflight AI innings summary service.
+ * Lookup order for completed innings:
+ *   1. PostgreSQL `InningsSummary` table (permanent archive)
+ *   2. Redis 24h cache (promotes valid cached AI summary into PostgreSQL)
+ *   3. Gemini 3.1 Flash Lite generation (singleflight + Redis lock + shared quota)
+ *   4. Deterministic highlights fallback (never overwrites a saved AI summary)
  */
 export class InningsSummaryService {
   private readonly prisma: PrismaClient;
@@ -125,6 +190,13 @@ export class InningsSummaryService {
     return this.llm !== null;
   }
 
+  public async listHistory(
+    matchId: string,
+    limit?: number,
+  ): Promise<InningsHistoryResponse | null> {
+    return listMatchInningsHistory(this.prisma, matchId, { limit });
+  }
+
   public buildPrompt(facts: InningsSummaryFacts) {
     const promptFacts = {
       matchName: facts.matchName,
@@ -144,8 +216,9 @@ export class InningsSummaryService {
       dotBalls: facts.dotBalls,
       fours: facts.fours,
       sixes: facts.sixes,
-      battingFigures: facts.battingFigures,
-      bowlingFigures: facts.bowlingFigures,
+      // Keep prompt compact while returning full figures on scorecard snapshots.
+      battingFigures: facts.battingFigures.slice(0, 6),
+      bowlingFigures: facts.bowlingFigures.slice(0, 5),
       topPartnerships: facts.topPartnerships,
       phases: facts.phases,
       turningPoints: facts.turningPoints,
@@ -181,7 +254,7 @@ export class InningsSummaryService {
     try {
       await this.redis.set(cacheKey, JSON.stringify(record), "EX", this.cacheTtlSeconds);
     } catch {
-      // Cache write failure must not discard a successfully generated recap.
+      // Cache write failure must not discard a successfully persisted recap.
     }
   }
 
@@ -229,12 +302,53 @@ export class InningsSummaryService {
     }
   }
 
+  private async persistAndWarmCache(
+    facts: InningsSummaryFacts,
+    cacheKey: string,
+    record: CachedSummaryRecord,
+    model?: string | null,
+  ): Promise<CachedSummaryRecord> {
+    const parsedDate = new Date(record.generatedAt);
+    const { record: saved } = await saveInningsSummaryIfAbsent(this.prisma, {
+      matchId: facts.matchId,
+      cycle: facts.cycle,
+      innings: facts.innings,
+      summary: record.summary,
+      model: model ?? null,
+      generatedAt: Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
+    });
+    const canonical: CachedSummaryRecord = {
+      summary: saved.summary,
+      generatedAt: saved.generatedAt.toISOString(),
+    };
+    await this.writeCache(cacheKey, canonical);
+    return canonical;
+  }
+
   async getSummary(
     matchId: string,
     options: { innings: 1 | 2; cycle?: number },
   ): Promise<InningsSummaryResponse | null> {
     const facts = await buildInningsSummaryContext(this.prisma, matchId, options);
     if (!facts) return null;
+
+    const keys = getInningsSummaryCacheKeys(facts.matchId, facts.cycle, facts.innings);
+
+    // 1. Check PostgreSQL archive FIRST — even if historical balls were later pruned,
+    //    a previously persisted valid AI summary remains accessible forever.
+    const saved = await getSavedInningsSummary(this.prisma, {
+      matchId: facts.matchId,
+      cycle: facts.cycle,
+      innings: facts.innings,
+    });
+    if (saved) {
+      const record: CachedSummaryRecord = {
+        summary: saved.summary,
+        generatedAt: saved.generatedAt.toISOString(),
+      };
+      await this.writeCache(keys.cacheKey, record);
+      return makeReadyResponse(facts, record, { cached: false, persisted: true });
+    }
 
     if (facts.deliveriesCount === 0) {
       return makeBaseFallback(facts, "insufficient_data", "insufficient_data");
@@ -244,37 +358,30 @@ export class InningsSummaryService {
       return makeBaseFallback(facts, "not_completed", "in_progress");
     }
 
-    const keys = getInningsSummaryCacheKeys(facts.matchId, facts.cycle, facts.innings);
-
-    // 1. Fast cache hit (zero LLM calls, zero quota consumed).
+    // 2. Check existing Redis 24h cache; if found, promote it into PostgreSQL!
     const cached = await this.readCache(keys.cacheKey);
     if (cached) {
-      return {
-        matchId: facts.matchId,
-        cycle: facts.cycle,
-        innings: facts.innings,
-        status: "ready",
-        source: "ai",
-        cached: true,
-        generatedAt: cached.generatedAt,
-        summary: cached.summary,
-        highlights: facts.highlights,
-      };
+      try {
+        const persisted = await this.persistAndWarmCache(facts, keys.cacheKey, cached);
+        return makeReadyResponse(facts, persisted, { cached: true, persisted: true });
+      } catch {
+        return makeReadyResponse(facts, cached, { cached: true, persisted: false });
+      }
     }
 
-    // 2. If LLM is unconfigured, fall back immediately to deterministic highlights.
+    // 3. If LLM is unconfigured, fall back immediately (never persist deterministic fallback).
     if (!this.llm) {
       return makeBaseFallback(facts, "unconfigured");
     }
 
-    // 3. Coalesce concurrent requests within this process.
+    // 4. Coalesce concurrent requests within this process.
     const existingFlight = this.inFlight.get(keys.cacheKey);
     if (existingFlight) {
       const result = await existingFlight;
       return result.status === "ready" ? { ...result, cached: true } : result;
     }
 
-    // 4. Respect short failure cooldown so outages/timeouts don't hammer Gemini.
+    // 5. Respect short failure cooldown so outages/timeouts don't hammer Gemini.
     if (await this.hasFailureCooldown(keys.failKey)) {
       return makeBaseFallback(facts, "unavailable");
     }
@@ -298,24 +405,25 @@ export class InningsSummaryService {
       return makeBaseFallback(facts, "unconfigured");
     }
 
-    // Cross-instance singleflight lock; if Redis is unavailable, fail safely to
-    // deterministic highlights rather than bypassing distributed deduplication or quotas.
     const lockToken = randomUUID();
     const locked = await this.acquireLock(keys.lockKey, lockToken);
     if (!locked) {
+      // Another instance may have just persisted or cached the summary.
+      const savedAfter = await getSavedInningsSummary(this.prisma, {
+        matchId: facts.matchId,
+        cycle: facts.cycle,
+        innings: facts.innings,
+      });
+      if (savedAfter) {
+        return makeReadyResponse(
+          facts,
+          { summary: savedAfter.summary, generatedAt: savedAfter.generatedAt.toISOString() },
+          { cached: false, persisted: true },
+        );
+      }
       const recheck = await this.readCache(keys.cacheKey);
       if (recheck) {
-        return {
-          matchId: facts.matchId,
-          cycle: facts.cycle,
-          innings: facts.innings,
-          status: "ready",
-          source: "ai",
-          cached: true,
-          generatedAt: recheck.generatedAt,
-          summary: recheck.summary,
-          highlights: facts.highlights,
-        };
+        return makeReadyResponse(facts, recheck, { cached: true, persisted: false });
       }
       return makeBaseFallback(
         facts,
@@ -324,20 +432,25 @@ export class InningsSummaryService {
     }
 
     try {
-      // Double-check cache after acquiring lock (another instance may have just finished).
+      // Double-check PostgreSQL and Redis after acquiring the distributed lock.
+      const savedAfterLock = await getSavedInningsSummary(this.prisma, {
+        matchId: facts.matchId,
+        cycle: facts.cycle,
+        innings: facts.innings,
+      });
+      if (savedAfterLock) {
+        const record: CachedSummaryRecord = {
+          summary: savedAfterLock.summary,
+          generatedAt: savedAfterLock.generatedAt.toISOString(),
+        };
+        await this.writeCache(keys.cacheKey, record);
+        return makeReadyResponse(facts, record, { cached: false, persisted: true });
+      }
+
       const afterLock = await this.readCache(keys.cacheKey);
       if (afterLock) {
-        return {
-          matchId: facts.matchId,
-          cycle: facts.cycle,
-          innings: facts.innings,
-          status: "ready",
-          source: "ai",
-          cached: true,
-          generatedAt: afterLock.generatedAt,
-          summary: afterLock.summary,
-          highlights: facts.highlights,
-        };
+        const persisted = await this.persistAndWarmCache(facts, keys.cacheKey, afterLock);
+        return makeReadyResponse(facts, persisted, { cached: true, persisted: true });
       }
 
       if (this.consumeQuota) {
@@ -374,23 +487,18 @@ export class InningsSummaryService {
         return makeBaseFallback(facts, "unavailable");
       }
 
-      const generatedAt = new Date().toISOString();
-      await this.writeCache(keys.cacheKey, {
+      const record: CachedSummaryRecord = {
         summary: validated.data,
-        generatedAt,
-      });
-
-      return {
-        matchId: facts.matchId,
-        cycle: facts.cycle,
-        innings: facts.innings,
-        status: "ready",
-        source: "ai",
-        cached: false,
-        generatedAt,
-        summary: validated.data,
-        highlights: facts.highlights,
+        generatedAt: new Date().toISOString(),
       };
+      const saved = await this.persistAndWarmCache(
+        facts,
+        keys.cacheKey,
+        record,
+        completion.model ?? this.llm.model,
+      );
+
+      return makeReadyResponse(facts, saved, { cached: false, persisted: true });
     } catch {
       await this.markFailureCooldown(keys.failKey);
       return makeBaseFallback(facts, "unavailable");

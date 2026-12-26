@@ -72,6 +72,12 @@ export {
   type RecentDeliverySummary,
 } from "./matchContext.js";
 export {
+  getSavedInningsSummary,
+  listMatchInningsHistory,
+  saveInningsSummaryIfAbsent,
+  type SavedInningsSummaryRecord,
+} from "./inningsSummary.js";
+export {
   createApprovedChatMessage,
   listApprovedChatMessages,
   markOutboxPublishedIfPending,

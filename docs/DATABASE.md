@@ -26,6 +26,7 @@ Krikbuzz Live uses **PostgreSQL 17** with **Prisma 7** (`@prisma/adapter-pg` / `
 | `OutboxEvent` | Transactional event log for reliable Redis Pub/Sub fan-out and lease recovery | `@@unique([matchId, eventType, seq])`, `@@index([status, availableAt, createdAt])`, `@@index([status, leaseExpiresAt])`, `@@index([matchId, seq, status])` |
 | `PushSubscription` | User-owned Web Push endpoints per match (max 5/user/match) | `@@unique([matchId, endpoint])`, `@@index([matchId])`, `@@index([userId])` |
 | `PushDelivery` | Per-subscription wicket push claim/lease/deduplication record | `@@unique([matchId, seq, subscriptionId])`, `@@index([matchId, seq])`, `@@index([status, leaseExpiresAt])` |
+| `InningsSummary` | Permanent AI innings recap archive keyed per `(matchId, cycle, innings)` | `@@unique([matchId, cycle, innings])`, `@@index([matchId, generatedAt])`, `CHECK (cycle >= 1)`, `CHECK (innings IN (1, 2))` |
 
 ## 3. SQL CHECK Constraints
 
@@ -71,6 +72,7 @@ Both `saveBallCommentary()` and `saveBallCommentaries()` (`packages/db/src/comme
 3. `20261224153000_add_user_token_version` — `User.tokenVersion` for server-side JWT revocation.
 4. `20261225113000_add_web_push` — `PushSubscription` and `PushDelivery` tables.
 5. `20261225114500_push_delivery_lease` — `leaseOwner` / `leaseExpiresAt` columns for crash-recoverable push delivery leases.
+6. `20261226160000_add_innings_summary` — `InningsSummary` permanent archive table with `UNIQUE (matchId, cycle, innings)`, `CHECK` constraints, and `generatedAt` index.
 
 ## 8. Historical Ball Retention
 

@@ -4,6 +4,7 @@ import type {
   BallEvent,
   CapabilitiesResponse,
   Innings,
+  InningsHistoryResponse,
   InningsScore,
   InningsSummaryResponse,
   LoginRequest,
@@ -294,6 +295,18 @@ export const api = {
     }
     return apiRequest<InningsSummaryResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/innings-summary?${params.toString()}`,
+      signal ? { signal } : {},
+    );
+  },
+
+  getInningsHistory(
+    matchId: string,
+    limit = 20,
+    signal?: AbortSignal,
+  ): Promise<InningsHistoryResponse> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    return apiRequest<InningsHistoryResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/innings-history?${params.toString()}`,
       signal ? { signal } : {},
     );
   },
