@@ -1,10 +1,18 @@
 import {
+  buildCommentaryMatchContext,
   listBallsNeedingCommentary,
   saveBallCommentary,
+  type CommentaryMatchContext,
   type PrismaClient,
   type SaveCommentaryResult,
 } from "@krikbuzz/db";
 import { LlmProviderError, type BallEvent, type LlmClient } from "@krikbuzz/shared";
+import {
+  buildGeminiLiveDeliveryContext,
+  CommentaryPoolBusyError,
+  CommentaryPoolPausedError,
+  type GeminiLiveSessionPool,
+} from "./geminiLiveCommentary.js";
 
 const COMMENTARY_SYSTEM_PROMPT = [
   "You are a concise cricket commentator.",
@@ -54,14 +62,19 @@ export function normalizeCommentaryLine(raw: string): string | null {
 
 export interface CommentaryWorkerOptions {
   prisma: PrismaClient;
-  llm: LlmClient;
+  /** Legacy OpenAI-compatible LLM client (used when provider=openai-compatible). */
+  llm?: LlmClient | null;
+  /** Preferred Gemini Live multi-session commentary pool (used when provider=gemini-live). */
+  livePool?: GeminiLiveSessionPool | null;
   pollIntervalMs?: number;
   batchSize?: number;
   retryBaseMs?: number;
   maxRetryBackoffMs?: number;
   /** Maximum fallback exponential backoff on HTTP 429 without Retry-After (default: 5 min). */
   maxRateLimitBackoffMs?: number;
-  /** Optional idle guard; when returning false, ticks are skipped until resumed. */
+  /** Maximum buffered out-of-order completions per match:cycle before pausing new dispatches. */
+  maxOrderedBufferSize?: number;
+  /** Optional idle guard; when returning false, ticks are skipped and Live pool pauses cleanly. */
   shouldPoll?: () => boolean;
   onCommentarySaved?: (result: SaveCommentaryResult) => void;
   onError?: (error: unknown, ball?: BallEvent) => void;
@@ -84,36 +97,286 @@ export interface CommentaryTickStats {
  */
 export class CommentaryWorker {
   private readonly prisma: PrismaClient;
-  private readonly llm: LlmClient;
+  private readonly llm: LlmClient | null;
+  private readonly livePool: GeminiLiveSessionPool | null;
   private readonly pollIntervalMs: number;
   private readonly batchSize: number;
   private readonly retryBaseMs: number;
   private readonly maxRetryBackoffMs: number;
   private readonly maxRateLimitBackoffMs: number;
+  private readonly maxOrderedBufferSize: number;
   private readonly maxRetryAfterMs = 60 * 60 * 1000;
   private readonly shouldPoll?: () => boolean;
   private readonly onCommentarySaved?: (result: SaveCommentaryResult) => void;
   private readonly onError?: (error: unknown, ball?: BallEvent) => void;
 
   private readonly retryState = new Map<string, { failures: number; nextAt: number }>();
+  private readonly inFlightBallIds = new Set<string>();
+  /**
+   * Bounded per-match:cycle buffer ensuring concurrent Live completions are
+   * persisted and emitted to the outbox strictly in ascending `seq` order.
+   * Buffered entries remain `commentary IS NULL` in PostgreSQL until flushed,
+   * so crashes/restarts safely recover them.
+   */
+  private readonly orderedBuffers = new Map<
+    string,
+    Map<number, { ball: BallEvent; text: string }>
+  >();
   private globalCooldownUntilMs = 0;
   private globalRateLimitHits = 0;
   private timer: NodeJS.Timeout | null = null;
   private activeTick: Promise<CommentaryTickStats> | null = null;
   private running = false;
   private ticking = false;
+  private idlePaused = false;
 
   constructor(options: CommentaryWorkerOptions) {
     this.prisma = options.prisma;
-    this.llm = options.llm;
+    this.llm = options.llm ?? null;
+    this.livePool = options.livePool ?? null;
+    if (!this.llm && !this.livePool) {
+      throw new Error("CommentaryWorker requires either livePool or llm");
+    }
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
     this.batchSize = options.batchSize ?? 5;
     this.retryBaseMs = options.retryBaseMs ?? 2000;
     this.maxRetryBackoffMs = options.maxRetryBackoffMs ?? 60_000;
     this.maxRateLimitBackoffMs = options.maxRateLimitBackoffMs ?? 300_000;
+    this.maxOrderedBufferSize = Math.max(
+      this.livePool ? this.livePool.poolSize : 1,
+      options.maxOrderedBufferSize ?? (this.livePool ? this.livePool.poolSize * 4 : 12),
+    );
     this.shouldPoll = options.shouldPoll;
     this.onCommentarySaved = options.onCommentarySaved;
     this.onError = options.onError;
+  }
+
+  private applyRateLimitCooldown(nowMs: number, err: LlmProviderError): void {
+    this.globalRateLimitHits += 1;
+    const cooldownMs =
+      err.retryAfterSeconds !== undefined && err.retryAfterSeconds > 0
+        ? Math.min(err.retryAfterSeconds * 1000, this.maxRetryAfterMs)
+        : Math.min(
+            this.maxRateLimitBackoffMs,
+            this.retryBaseMs * Math.pow(2, this.globalRateLimitHits - 1),
+          );
+    this.globalCooldownUntilMs = Math.max(this.globalCooldownUntilMs, nowMs + cooldownMs);
+  }
+
+  private recordBallFailure(
+    ball: BallEvent,
+    nowMs: number,
+    prevFailures: number,
+    err: unknown,
+  ): void {
+    const nextFailures = prevFailures + 1;
+    const delay = Math.min(
+      this.maxRetryBackoffMs,
+      this.retryBaseMs * Math.pow(2, nextFailures - 1),
+    );
+    this.retryState.set(ball.id, {
+      failures: nextFailures,
+      nextAt: nowMs + delay,
+    });
+    this.onError?.(err, ball);
+  }
+
+  private getOrderedBuffer(matchKey: string): Map<number, { ball: BallEvent; text: string }> {
+    let buf = this.orderedBuffers.get(matchKey);
+    if (!buf) {
+      buf = new Map();
+      this.orderedBuffers.set(matchKey, buf);
+    }
+    return buf;
+  }
+
+  private async flushOrderedBuffer(
+    matchKey: string,
+    pendingSeqsAsc: number[],
+    nowMs: number,
+    stats: CommentaryTickStats,
+  ): Promise<void> {
+    const buf = this.orderedBuffers.get(matchKey);
+    if (!buf || buf.size === 0) return;
+
+    // Persist strictly in ascending sequence order starting at the earliest still-pending ball.
+    for (const seq of pendingSeqsAsc) {
+      const entry = buf.get(seq);
+      if (!entry) {
+        // Stop at the first gap so no later delivery is published ahead of an earlier one.
+        break;
+      }
+      try {
+        const saved = await saveBallCommentary(this.prisma, {
+          ballId: entry.ball.id,
+          commentary: entry.text,
+        });
+        buf.delete(seq);
+        this.retryState.delete(entry.ball.id);
+        if (saved) {
+          stats.generated += 1;
+          this.onCommentarySaved?.(saved);
+        } else {
+          stats.skippedDuplicate += 1;
+        }
+      } catch (err) {
+        buf.delete(seq);
+        stats.failed += 1;
+        this.recordBallFailure(
+          entry.ball,
+          nowMs,
+          this.retryState.get(entry.ball.id)?.failures ?? 0,
+          err,
+        );
+        break;
+      }
+    }
+
+    if (buf.size === 0) {
+      this.orderedBuffers.delete(matchKey);
+    }
+  }
+
+  private async runLiveBatch(
+    balls: BallEvent[],
+    nowMs: number,
+    stats: CommentaryTickStats,
+  ): Promise<void> {
+    const livePool = this.livePool!;
+    const ballsByMatchCycle = new Map<string, BallEvent[]>();
+    for (const ball of balls) {
+      const key = `${ball.matchId}:${ball.cycle}`;
+      const list = ballsByMatchCycle.get(key);
+      if (list) list.push(ball);
+      else ballsByMatchCycle.set(key, [ball]);
+    }
+
+    // Evict stale cycle buffers when a match advances to a new active cycle.
+    const activeMatchIds = new Set(balls.map((b) => b.matchId));
+    for (const key of Array.from(this.orderedBuffers.keys())) {
+      const sep = key.lastIndexOf(":");
+      const mId = sep >= 0 ? key.slice(0, sep) : key;
+      if (activeMatchIds.has(mId) && !ballsByMatchCycle.has(key)) {
+        this.orderedBuffers.delete(key);
+      }
+    }
+
+    // Flush any previously buffered entries that are now unblocked in strict ascending order.
+    for (const [matchKey, matchBalls] of ballsByMatchCycle) {
+      const pendingSeqsAsc = matchBalls.map((b) => b.seq).sort((a, b) => a - b);
+      await this.flushOrderedBuffer(matchKey, pendingSeqsAsc, nowMs, stats);
+    }
+
+    const readyBalls: Array<{ ball: BallEvent; prevFailures: number; matchKey: string }> = [];
+
+    for (const ball of balls) {
+      const matchKey = `${ball.matchId}:${ball.cycle}`;
+      const buf = this.orderedBuffers.get(matchKey);
+      if (this.inFlightBallIds.has(ball.id)) continue;
+      if (buf?.has(ball.seq)) continue; // Already generated and awaiting earlier seq flush.
+      const retry = this.retryState.get(ball.id);
+      if (retry && retry.nextAt > nowMs) {
+        stats.backoffSkipped += 1;
+        continue;
+      }
+      // Enforce bounded ordered buffer per match: never dispatch beyond cap while an earlier gap persists.
+      const matchBalls = ballsByMatchCycle.get(matchKey) ?? [];
+      const earliestPendingSeq = matchBalls[0]?.seq ?? ball.seq;
+      if (
+        buf &&
+        buf.size >= this.maxOrderedBufferSize &&
+        ball.seq > earliestPendingSeq
+      ) {
+        continue;
+      }
+      readyBalls.push({ ball, prevFailures: retry?.failures ?? 0, matchKey });
+      if (readyBalls.length >= livePool.poolSize) break;
+    }
+
+    if (readyBalls.length === 0) return;
+
+    // Fetch authoritative grounded match context once per distinct match.
+    const matchContexts = new Map<string, CommentaryMatchContext | null>();
+    const uniqueMatchIds = Array.from(new Set(readyBalls.map((entry) => entry.ball.matchId)));
+    await Promise.all(
+      uniqueMatchIds.map(async (matchId) => {
+        const ctx = await buildCommentaryMatchContext(this.prisma, matchId);
+        matchContexts.set(matchId, ctx);
+      }),
+    );
+
+    let rateLimitedInTick = false;
+
+    const tasks = readyBalls.map(async ({ ball, prevFailures, matchKey }) => {
+      this.inFlightBallIds.add(ball.id);
+      try {
+        const ctx = matchContexts.get(ball.matchId) ?? null;
+        const facts = ctx?.ballFacts.get(ball.id);
+        const deliveryContext = buildGeminiLiveDeliveryContext(ball, facts);
+        const correlation = {
+          matchId: ball.matchId,
+          seq: ball.seq,
+          ballId: ball.id,
+          cycle: ball.cycle,
+        };
+
+        const generated = await livePool.generate(
+          correlation,
+          deliveryContext,
+          async () => {
+            const refreshed = await buildCommentaryMatchContext(this.prisma, ball.matchId);
+            return refreshed?.summary ?? null;
+          },
+        );
+
+        // Strictly verify correlation before buffering/persisting so a response can never attach to the wrong ball.
+        if (
+          generated.correlation.ballId !== ball.id ||
+          generated.correlation.matchId !== ball.matchId ||
+          generated.correlation.seq !== ball.seq ||
+          generated.correlation.cycle !== ball.cycle
+        ) {
+          throw new Error(
+            `Commentary correlation mismatch for ballId=${ball.id} seq=${ball.seq}`,
+          );
+        }
+
+        // Buffer completion for strict ascending `seq` persistence & outbox emission.
+        this.getOrderedBuffer(matchKey).set(ball.seq, { ball, text: generated.text });
+        this.retryState.delete(ball.id);
+        if (!rateLimitedInTick && nowMs >= this.globalCooldownUntilMs) {
+          this.globalRateLimitHits = 0;
+          this.globalCooldownUntilMs = 0;
+        }
+      } catch (err) {
+        if (
+          err instanceof CommentaryPoolPausedError ||
+          err instanceof CommentaryPoolBusyError
+        ) {
+          // Leave delivery untouched in DB for clean recovery once resumed/free.
+          return;
+        }
+        stats.failed += 1;
+        if (err instanceof LlmProviderError && err.statusCode === 429) {
+          rateLimitedInTick = true;
+          this.applyRateLimitCooldown(nowMs, err);
+          stats.rateLimitPaused = true;
+          this.onError?.(err, ball);
+          return;
+        }
+        this.recordBallFailure(ball, nowMs, prevFailures, err);
+      } finally {
+        this.inFlightBallIds.delete(ball.id);
+      }
+    });
+
+    await Promise.allSettled(tasks);
+
+    // Flush completed results strictly in ascending `seq` order per match.
+    for (const [matchKey, matchBalls] of ballsByMatchCycle) {
+      const pendingSeqsAsc = matchBalls.map((b) => b.seq).sort((a, b) => a - b);
+      await this.flushOrderedBuffer(matchKey, pendingSeqsAsc, nowMs, stats);
+    }
   }
 
   async tick(nowMs = Date.now()): Promise<CommentaryTickStats> {
@@ -137,6 +400,12 @@ export class CommentaryWorker {
       });
       stats.inspected = balls.length;
 
+      if (this.livePool) {
+        await this.runLiveBatch(balls, nowMs, stats);
+        return stats;
+      }
+
+      const llm = this.llm!;
       for (const ball of balls) {
         const retry = this.retryState.get(ball.id);
         if (retry && retry.nextAt > nowMs) {
@@ -146,7 +415,7 @@ export class CommentaryWorker {
 
         try {
           const deliveryJson = JSON.stringify(buildCommentaryDeliveryPayload(ball));
-          const llmResult = await this.llm.complete({
+          const llmResult = await llm.complete({
             messages: [
               { role: "system", content: COMMENTARY_SYSTEM_PROMPT },
               { role: "user", content: `<delivery>${deliveryJson}</delivery>` },
@@ -178,31 +447,13 @@ export class CommentaryWorker {
         } catch (err) {
           stats.failed += 1;
           if (err instanceof LlmProviderError && err.statusCode === 429) {
-            this.globalRateLimitHits += 1;
-            const cooldownMs =
-              err.retryAfterSeconds !== undefined && err.retryAfterSeconds > 0
-                ? Math.min(err.retryAfterSeconds * 1000, this.maxRetryAfterMs)
-                : Math.min(
-                    this.maxRateLimitBackoffMs,
-                    this.retryBaseMs * Math.pow(2, this.globalRateLimitHits - 1),
-                  );
-            this.globalCooldownUntilMs = nowMs + cooldownMs;
+            this.applyRateLimitCooldown(nowMs, err);
             stats.rateLimitPaused = true;
             this.onError?.(err, ball);
             // Stop remaining items in this batch immediately to avoid amplifying 429s.
             break;
           }
-          const prevFailures = retry?.failures ?? 0;
-          const nextFailures = prevFailures + 1;
-          const delay = Math.min(
-            this.maxRetryBackoffMs,
-            this.retryBaseMs * Math.pow(2, nextFailures - 1),
-          );
-          this.retryState.set(ball.id, {
-            failures: nextFailures,
-            nextAt: nowMs + delay,
-          });
-          this.onError?.(err, ball);
+          this.recordBallFailure(ball, nowMs, retry?.failures ?? 0, err);
         }
       }
     } catch (err) {
@@ -225,8 +476,35 @@ export class CommentaryWorker {
     return promise;
   }
 
+  /**
+   * Pauses commentary polling and cleanly closes idle Gemini Live sessions
+   * when the simulator enters its 5-minute idle pause.
+   */
+  async pauseForIdle(): Promise<void> {
+    if (this.idlePaused) return;
+    this.idlePaused = true;
+    if (this.livePool) {
+      await this.livePool.pauseForIdle().catch(() => undefined);
+    }
+    // Discard uncommitted in-memory ordered completions so DB recovery replays in strict order.
+    this.orderedBuffers.clear();
+  }
+
+  /**
+   * Re-enables commentary polling after an idle pause. Sessions are opened
+   * lazily and seeded with fresh authoritative match state.
+   */
+  resume(): void {
+    if (!this.idlePaused) return;
+    this.idlePaused = false;
+    this.livePool?.resume();
+  }
+
   nudge(): void {
     if (!this.running || this.ticking) return;
+    if (this.idlePaused) {
+      this.resume();
+    }
     if (Date.now() < this.globalCooldownUntilMs) return;
     void this.runTick();
   }
@@ -238,8 +516,15 @@ export class CommentaryWorker {
     const runOrSkip = () => {
       if (!this.running) return;
       if (this.shouldPoll && !this.shouldPoll()) {
-        scheduleNext();
+        if (!this.idlePaused) {
+          void this.pauseForIdle().finally(scheduleNext);
+        } else {
+          scheduleNext();
+        }
         return;
+      }
+      if (this.idlePaused) {
+        this.resume();
       }
       void this.runTick().finally(scheduleNext);
     };
@@ -258,12 +543,16 @@ export class CommentaryWorker {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    await this.livePool?.close().catch(() => undefined);
     if (this.activeTick) {
       await this.activeTick.catch(() => undefined);
       this.activeTick = null;
     }
+    this.inFlightBallIds.clear();
+    this.orderedBuffers.clear();
     this.retryState.clear();
     this.globalCooldownUntilMs = 0;
     this.globalRateLimitHits = 0;
+    this.idlePaused = false;
   }
 }

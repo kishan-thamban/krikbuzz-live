@@ -8,6 +8,7 @@ import { createOpenAiCompatibleLlmClient, type LlmClient } from "@krikbuzz/share
 import { Redis } from "ioredis";
 import { CommentaryWorker } from "./commentary.js";
 import type { WorkerEnv } from "./env.js";
+import { GeminiLiveSessionPool } from "./geminiLiveCommentary.js";
 import { OutboxRelay } from "./outboxRelay.js";
 import {
   createWebPushSender,
@@ -55,8 +56,10 @@ export interface StartWorkerRuntimeOptions {
   prisma?: PrismaClient;
   /** Optional shared Redis command client (must NOT be a subscriber connection). */
   redis?: Redis;
-  /** Optional shared LLM client. */
+  /** Optional shared LLM client (legacy openai-compatible commentary provider). */
   llmClient?: LlmClient | null;
+  /** Optional custom Gemini Live commentary session pool (used in tests). */
+  liveCommentaryPool?: GeminiLiveSessionPool | null;
   /** Optional custom push sender (used in tests). */
   pushSender?: WicketPushSender | null;
   /** Returns true when active viewers (e.g., WebSocket clients) are connected. */
@@ -94,8 +97,39 @@ export function startWorkerRuntime(
   const redis = options.redis ?? createWorkerRedisClient(env.redisUrl);
 
   const ownsLlm = options.llmClient === undefined;
-  const llmClient: LlmClient | null =
-    options.llmClient !== undefined
+  const useGeminiLiveCommentary =
+    env.commentary.enabled && env.commentary.provider === "gemini-live";
+
+  const liveCommentaryPool: GeminiLiveSessionPool | null =
+    options.liveCommentaryPool !== undefined
+      ? env.commentary.enabled
+        ? options.liveCommentaryPool
+        : null
+      : useGeminiLiveCommentary && env.commentary.live.apiKey
+        ? new GeminiLiveSessionPool({
+            apiKey: env.commentary.live.apiKey,
+            model: env.commentary.live.model,
+            poolSize: env.commentary.live.poolSize,
+            rotateAfterDeliveries: env.commentary.live.rotateAfterDeliveries,
+            generationTimeoutMs: env.commentary.live.timeoutMs,
+            retryBaseMs: env.commentary.retryBaseMs,
+            onSessionEvent: (evt) => {
+              console.log(
+                JSON.stringify({
+                  level: evt.type === "error" ? "warn" : "info",
+                  event: "commentary_live_session",
+                  sessionId: evt.sessionId,
+                  type: evt.type,
+                  ...(evt.detail ? { detail: evt.detail } : {}),
+                }),
+              );
+            },
+          })
+        : null;
+
+  const llmClient: LlmClient | null = useGeminiLiveCommentary
+    ? null
+    : options.llmClient !== undefined
       ? env.commentary.enabled
         ? options.llmClient
         : null
@@ -148,28 +182,30 @@ export function startWorkerRuntime(
     },
   });
 
-  const commentaryWorker = llmClient
-    ? new CommentaryWorker({
-        prisma,
-        llm: llmClient,
-        pollIntervalMs: env.commentary.pollIntervalMs,
-        batchSize: env.commentary.batchSize,
-        retryBaseMs: env.commentary.retryBaseMs,
-        shouldPoll: () => !isIdle(),
-        onCommentarySaved: (saved) => {
-          console.log(
-            `[commentary] saved match=${saved.matchId} seq=${saved.seq}`,
-          );
-          relay.nudge();
-        },
-        onError: (err, ball) => {
-          const detail = ball
-            ? `match=${ball.matchId} seq=${ball.seq}: ${err instanceof Error ? err.message : String(err)}`
-            : err;
-          recordError("commentary", detail);
-        },
-      })
-    : null;
+  const commentaryWorker =
+    liveCommentaryPool || llmClient
+      ? new CommentaryWorker({
+          prisma,
+          llm: llmClient,
+          livePool: liveCommentaryPool,
+          pollIntervalMs: env.commentary.pollIntervalMs,
+          batchSize: env.commentary.batchSize,
+          retryBaseMs: env.commentary.retryBaseMs,
+          shouldPoll: () => !isIdle(),
+          onCommentarySaved: (saved) => {
+            console.log(
+              `[commentary] saved match=${saved.matchId} seq=${saved.seq}`,
+            );
+            relay.nudge();
+          },
+          onError: (err, ball) => {
+            const detail = ball
+              ? `match=${ball.matchId} seq=${ball.seq}: ${err instanceof Error ? err.message : String(err)}`
+              : err;
+            recordError("commentary", detail);
+          },
+        })
+      : null;
 
   const pushWorker =
     env.webPush.enabled &&
@@ -341,6 +377,7 @@ export function startWorkerRuntime(
     simulator.notifyActivity();
     if (wasPaused) {
       relay.nudge();
+      commentaryWorker?.resume();
       commentaryWorker?.nudge();
       pushWorker?.nudge();
       void runReconciliation(true);

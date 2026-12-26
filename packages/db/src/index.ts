@@ -42,8 +42,15 @@ export {
   type RequeueOutboxResult,
 } from "./outbox.js";
 export {
+  buildCommentaryMatchContext,
   listBallsNeedingCommentary,
   saveBallCommentary,
+  type CommentaryBallFacts,
+  type CommentaryBowlerFigures,
+  type CommentaryMatchContext,
+  type CommentaryMatchSummary,
+  type CommentaryRecentOutcome,
+  type CommentaryScoreAfterDelivery,
   type SaveCommentaryResult,
 } from "./commentary.js";
 export {

@@ -24,14 +24,19 @@ function main(): void {
   let workerRuntime: WorkerRuntime | null = null;
   let wsHubRef: MatchWebSocketHub | null = null;
 
+  const commentaryConfigured = workerEnv
+    ? workerEnv.commentary.enabled &&
+      (workerEnv.commentary.provider === "gemini-live"
+        ? Boolean(workerEnv.commentary.live.apiKey)
+        : Boolean(llmClient))
+    : Boolean(env.commentaryEnabled && llmClient);
+
   const app = createApp({
     env,
     prisma,
     redis,
     llmClient,
-    commentaryEnabled: Boolean(
-      (workerEnv ? workerEnv.commentary.enabled : env.commentaryEnabled) && llmClient,
-    ),
+    commentaryEnabled: commentaryConfigured,
     ...(env.embedWorker
       ? {
           onMatchActivity: () => workerRuntime?.notifyActivity(),

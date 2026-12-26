@@ -35,6 +35,17 @@ const workerEnvSchema = z.object({
     .enum(["true", "false"])
     .default("false")
     .transform((v) => v === "true"),
+  COMMENTARY_PROVIDER: z
+    .enum(["gemini-live", "openai-compatible"])
+    .default("gemini-live"),
+  COMMENTARY_LIVE_MODEL: z
+    .string()
+    .trim()
+    .min(1)
+    .default("models/gemini-2.5-flash-native-audio-latest"),
+  COMMENTARY_LIVE_POOL_SIZE: z.coerce.number().int().min(1).max(5).default(3),
+  COMMENTARY_LIVE_ROTATE_AFTER: z.coerce.number().int().min(1).max(50).default(10),
+  COMMENTARY_LIVE_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60000).default(15000),
   COMMENTARY_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60000).default(1000),
   COMMENTARY_BATCH_SIZE: z.coerce.number().int().min(1).max(50).default(5),
   COMMENTARY_RETRY_BASE_MS: z.coerce.number().int().min(50).max(60000).default(2000),
@@ -76,9 +87,17 @@ export interface WorkerEnv {
   readonly reconcileIntervalMs: number;
   readonly commentary: {
     readonly enabled: boolean;
+    readonly provider: "gemini-live" | "openai-compatible";
     readonly pollIntervalMs: number;
     readonly batchSize: number;
     readonly retryBaseMs: number;
+    readonly live: {
+      readonly model: string;
+      readonly poolSize: number;
+      readonly rotateAfterDeliveries: number;
+      readonly timeoutMs: number;
+      readonly apiKey: string | null;
+    };
   };
   readonly llm: {
     readonly baseUrl: string;
@@ -123,13 +142,16 @@ export function loadWorkerEnv(
     throw new Error("Invalid worker environment: REDIS_URL is required in production");
   }
 
-  const hasAnyLlm =
-    data.LLM_BASE_URL !== undefined ||
-    data.LLM_API_KEY !== undefined ||
-    data.LLM_MODEL !== undefined;
+  const hasOpenAiCompatParts =
+    data.LLM_BASE_URL !== undefined || data.LLM_MODEL !== undefined;
+  const allowGeminiKeyOnly =
+    data.COMMENTARY_ENABLED &&
+    data.COMMENTARY_PROVIDER === "gemini-live" &&
+    data.LLM_API_KEY !== undefined &&
+    !hasOpenAiCompatParts;
 
   let llm: WorkerEnv["llm"] = null;
-  if (hasAnyLlm) {
+  if (hasOpenAiCompatParts || (data.LLM_API_KEY !== undefined && !allowGeminiKeyOnly)) {
     if (!data.LLM_BASE_URL || !data.LLM_API_KEY || !data.LLM_MODEL) {
       throw new Error(
         "Invalid worker environment: LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL must all be provided together",
@@ -146,10 +168,17 @@ export function loadWorkerEnv(
     });
   }
 
-  if (data.COMMENTARY_ENABLED && !llm) {
-    throw new Error(
-      "Invalid worker environment: COMMENTARY_ENABLED=true requires LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL",
-    );
+  if (data.COMMENTARY_ENABLED) {
+    if (data.COMMENTARY_PROVIDER === "gemini-live" && !data.LLM_API_KEY) {
+      throw new Error(
+        "Invalid worker environment: COMMENTARY_ENABLED=true with COMMENTARY_PROVIDER=gemini-live requires LLM_API_KEY",
+      );
+    }
+    if (data.COMMENTARY_PROVIDER === "openai-compatible" && !llm) {
+      throw new Error(
+        "Invalid worker environment: COMMENTARY_ENABLED=true with COMMENTARY_PROVIDER=openai-compatible requires LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL",
+      );
+    }
   }
 
   let webPush: WorkerEnv["webPush"] = Object.freeze({
@@ -202,9 +231,17 @@ export function loadWorkerEnv(
     reconcileIntervalMs: data.RECONCILE_INTERVAL_MS,
     commentary: Object.freeze({
       enabled: data.COMMENTARY_ENABLED,
+      provider: data.COMMENTARY_PROVIDER,
       pollIntervalMs: data.COMMENTARY_POLL_INTERVAL_MS,
       batchSize: data.COMMENTARY_BATCH_SIZE,
       retryBaseMs: data.COMMENTARY_RETRY_BASE_MS,
+      live: Object.freeze({
+        model: data.COMMENTARY_LIVE_MODEL,
+        poolSize: data.COMMENTARY_LIVE_POOL_SIZE,
+        rotateAfterDeliveries: data.COMMENTARY_LIVE_ROTATE_AFTER,
+        timeoutMs: data.COMMENTARY_LIVE_TIMEOUT_MS,
+        apiKey: data.LLM_API_KEY ?? null,
+      }),
     }),
     llm,
     webPush,
