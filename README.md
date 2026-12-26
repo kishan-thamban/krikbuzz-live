@@ -4,7 +4,7 @@
 
 - **Production Frontend:** https://krikbuzz-live-snowy-seven.vercel.app/
 - **Production API / WebSocket:** https://krikbuzz-api-w4bw.onrender.com (`wss://krikbuzz-api-w4bw.onrender.com/ws`)
-- **Repository:** `https://github.com/kishan-thamban/krikbuzz-live` (`main`, latest code commit `4360e53`, docs `48b1437`)
+- **Repository:** `https://github.com/kishan-thamban/krikbuzz-live` (`main`, audited commit `d92ebea`)
 
 ---
 
@@ -13,10 +13,11 @@
 - **Self-built persistent match engine:** Drives an auto-looping demo match (`id: "demo"`) at a `3000ms` start-to-start cadence with zero external live cricket API dependencies.
 - **Strict ordered realtime delivery:** Native WebSocket hub (`/ws?matchId=<id>&since=<seq>`) backed by Redis Pub/Sub and subscribe-first PostgreSQL catch-up replay with deduplication and gap recovery.
 - **Over-by-over fan predictions & leaderboard:** Row-locked submission before the first ball of the over (`0-5`, `6-10`, `11+`), exactly-once settlement (`10` exact / `3` adjacent / `0` otherwise), tie-aware competition ranking, and refresh recovery via `GET /api/matches/:id/predictions/me`.
-- **Moderated fan chat:** Persistent authenticated fan chat capped at **5 messages per 10 seconds per user** (atomic Redis Lua script), failing closed (`422` blocked, `503` unconfigured/outage) so unmoderated messages are never persisted or broadcast. *(Note: live production currently reports `chatModeration: false` pending `MODERATION_PROVIDER=llm` on Render.)*
-- **Every-ball AI commentary (live in production):** Asynchronous 3-session Gemini Live API pool (`models/gemini-2.5-flash-native-audio-latest`, audio discarded, text transcript used) with early `generationComplete` resolution, strict grounding validation, atomic PostgreSQL CTE persistence, and live telemetry on `GET /api/health/details`.
+- **Moderated fan chat:** Persistent authenticated fan chat capped at **5 messages per 10 seconds per user** (atomic Redis Lua script), failing closed (`422` blocked, `503` unconfigured/outage) so unmoderated messages are never persisted or broadcast. *(Verified live `/api/capabilities` reports `chatModeration: true` as of `2026-12-26T10:57Z`; repo/Blueprint default remains `unconfigured`.)*
+- **Every-ball AI commentary (live in production):** Asynchronous 3-session Gemini Live API pool (`models/gemini-2.5-flash-native-audio-latest`, audio discarded, text transcript used) with early `generationComplete` resolution, strict grounding validation, atomic PostgreSQL CTE persistence, bounded `15_000ms` persistence timeout recovery (`persistTimeoutMs`), and live telemetry on `GET /api/health/details`.
 - **Grounded Ask the Match + optional Voice I/O:** Pre-calculated PostgreSQL match context (`POST /api/matches/:id/ask`, `{ question }` → `{ answer }`) with explicit refusal of unavailable facts, shared RPM/RPD Redis quotas, and browser-native Web Speech / `speechSynthesis` controls.
-- **Offline PWA scorecard shell & opt-in Web Push:** Installable web manifest (SVG + 192×192 + 512×512 PNG icons), zero-dependency Service Worker excluding `/api/*` and `/ws` from caching, `localStorage` scorecard snapshot fallback, and VAPID Web Push wicket alerts *(disabled in production by default)*.
+- **Persistent AI innings summaries & history archive:** On-demand Gemini 3.1 Flash Lite recaps for completed innings (`GET /api/matches/:id/innings-summary` & `/innings-history`), permanently archived in PostgreSQL `InningsSummary` behind a 24h Redis cache and singleflight lock with deterministic 3-highlight fallback.
+- **Offline PWA scorecard shell, ErrorBoundary & opt-in Web Push:** Installable web manifest (SVG + 192×192 + 512×512 PNG icons), zero-dependency Service Worker excluding `/api/*` and `/ws` from caching, `localStorage` scorecard snapshot fallback, React `ErrorBoundary` recovery UI, and VAPID Web Push wicket alerts *(repo/Blueprint default `WEB_PUSH_ENABLED=false`; verified live `/api/capabilities` reports `wicketPush: true` as of `2026-12-26T10:57Z`)*.
 
 ---
 
@@ -170,15 +171,15 @@ pnpm --filter @krikbuzz/api test
 node scripts/loadtest-50-ws.mjs
 ```
 
-### Verified Automated Test Totals (`main` @ `4360e53`)
+### Verified Automated Test Totals (`main` @ `d92ebea`)
 
 | Package | Test Files | Passed | Failed | Skipped |
 |---|---:|---:|---:|---:|
 | `@krikbuzz/shared` | 5 | **26** | 0 | 0 |
-| `web` | 6 | **56** | 0 | 0 |
-| `@krikbuzz/worker` | 6 | **61** | 0 | 0 |
-| `@krikbuzz/api` | 16 | **105** | 0 | 0 |
-| **Total** | **33** | **248** | **0** | **0** |
+| `web` | 9 | **68** | 0 | 0 |
+| `@krikbuzz/worker` | 7 | **62** | 0 | 0 |
+| `@krikbuzz/api` | 17 | **112** | 0 | 0 |
+| **Total** | **38** | **268** | **0** | **0** |
 
 - `pnpm build`: **5/5** packages passed.
 - `pnpm typecheck`: **5/5** packages passed.
@@ -186,13 +187,13 @@ node scripts/loadtest-50-ws.mjs
 
 ### Isolated Local 50-Client WebSocket Load Test (`scripts/loadtest-50-ws.mjs`)
 
-> **Important:** These are **isolated local test results** (`krikbuzz_test` + Redis DB `/1`), **not** production load-test results. Production load testing is intentionally not executed.
+> **Important:** These are **isolated local test results** (`krikbuzz_test` + Redis DB `/1` on `main` @ `d92ebea`), **not** production load-test results. Production load testing is intentionally not executed.
 
 - **Clients:** `50/50` received all emitted live balls (`300/300` deliveries)
 - **Integrity:** `0` missing, `0` duplicates, `0` out-of-order clients, `0` connection errors
 - **Reconnect replay:** `10/10` disconnected clients replayed missed deliveries strictly in order from `since=<lastSeq>`
-- **Broadcast latency:** **`p50 37 ms`** · **`p95 113 ms`** · **`p99 114 ms`** · **`max 115 ms`** (target: `< 1000 ms`)
-- **Resource delta:** `+0.5 MB` RSS, `+11.49 MB` heap, `1.44M` Redis memory
+- **Broadcast latency:** **`p50 35 ms`** · **`p95 63 ms`** · **`p99 68 ms`** · **`max 69 ms`** (target: `< 1000 ms`)
+- **Resource delta:** `+0.57 MB` RSS, `+11.26 MB` heap, `1.44M` Redis memory
 
 ---
 
@@ -201,11 +202,11 @@ node scripts/loadtest-50-ws.mjs
 | Requirement | Area | Status | Notes |
 |---|---|---|---|
 | **M1** | Auth & roles (signup, login, Bearer JWT, Argon2id, FAN/ADMIN RBAC, `tokenVersion` logout) | **Implemented · Tested locally** | Verified via `auth.test.ts`; server-side enforcement |
-| **M2** | Live feed & data model (persistent monotonic `seq`, extras, dismissals, innings loop, SQL CHECKs) | **Implemented · Tested locally · Verified in production** | Live `demo` match crossed `seq=10000` (`cycle: 45`, `3000ms` start-to-start) |
-| **M3** | Realtime WebSocket hub (`/ws?matchId&since`), replay, dedup, Redis Pub/Sub | **Implemented · Tested locally · Verified in production** | Live WS probe `9993..10000` (`0` dup/OOO); 50-client `< 1s` test **passed locally**, prod unrun |
+| **M2** | Live feed & data model (persistent monotonic `seq`, extras, dismissals, innings loop, SQL CHECKs) | **Implemented · Tested locally · Verified in production** | Active-viewer `demo` match verified advancing at `3000ms` start-to-start (snapshot `2026-12-26T10:57Z`: `lastBallSeq: 12638`) |
+| **M3** | Realtime WebSocket hub (`/ws?matchId&since`), replay, dedup, Redis Pub/Sub | **Implemented · Tested locally · Verified in production** | Live WS replay verified with `0` dup/OOO (`2026-12-26T10:36Z`); 50-client `< 1s` test **passed locally** (`p99 68ms`), prod unrun |
 | **M4** | Predictions (`0-5`, `6-10`, `11+`), lock at over start, `10/3/0` scoring, leaderboard | **Implemented · Tested locally · Verified in production** | Live leaderboard returns 2 ranked users |
 | **M5** | Fan chat (`POST /api/matches/:id/chat`, `5/10s` RL, persistence, WS broadcast, moderation) | **Implemented · Tested locally · Enabled in production** | Live `/api/capabilities` reports `chatModeration: true` |
-| **M6(a)** | Every-ball AI commentary (async Gemini Live 3-session pool, ordered persistence) | **Implemented · Tested locally · Verified in production** | Live `commentary: true`, `commentaryPerMin: 20` vs `20`, `backlogLagSeqs: 1`, `lateTranscriptionChunks: 0` |
+| **M6(a)** | Every-ball AI commentary (async Gemini Live 3-session pool, ordered persistence) | **Implemented · Tested locally · Verified in production** | Post-`d92ebea` snapshot (`2026-12-26T10:57Z`): `totalGenerated: 339`, `totalSaved: 338`, `buffered: 0`, `lag: 1`, `avgPersistMs: 354 ms` |
 | **M6(b)** | Ask the Match (`POST /api/matches/:id/ask`, grounded facts, refusal, quotas) | **Implemented · Tested locally · Verified in production** | Live `askMatch: true`; `POST /api/matches/demo/ask` returned grounded `200` answer |
 | **M6(c)** | AI chat moderation (strict JSON, `422` block, fail-closed `503`) | **Implemented · Tested locally · Enabled in production** | Live `/api/capabilities` reports `chatModeration: true` |
 | **M7** | Product quality (responsive UI, states, keyboard nav, ARIA) | **Implemented · Verified live (browser) · Partial (AT unverified)** | `1440×900`, `390×844`, `360×800`, 0 console errors, `ArrowLeft`/`ArrowRight` tabs verified; real screen-reader AT unverified |
@@ -230,10 +231,11 @@ node scripts/loadtest-50-ws.mjs
 
 ## Honest Limitations & Free-Tier Behavior
 
-- **5-minute idle pause (`SIMULATOR_IDLE_PAUSE_MS=300000`):** While any WebSocket viewer is connected (or non-passive match API traffic arrives), the simulator drives `demo` continuously at `3000ms` start-to-start. After 5 minutes with no qualifying viewers, it pauses and releases its lock so Neon scales to zero and Upstash stays within 500k commands/month. Opening `/matches/demo` resumes cleanly from persisted PostgreSQL `nextSeq`. `GET /api/health` polling does **not** keep the simulator active.
+- **5-minute idle pause (`SIMULATOR_IDLE_PAUSE_MS=300000`):** While any WebSocket viewer is connected (or non-passive match API traffic arrives), the simulator drives `demo` continuously at `3000ms` start-to-start. After 5 minutes with no qualifying viewers, it pauses and releases its lock so Neon scales to zero and Upstash stays within 500k commands/month. Opening `/matches/demo` resumes cleanly from persisted PostgreSQL `nextSeq`. **UptimeRobot / `GET /api/health` monitoring:** pinging `/api/health` every 5 minutes helps keep the Render Free web container awake (preventing 15-min spin-down), but does **not** count as an active viewer and does **not** prevent the simulator's 5-minute idle pause.
 - **Render Free cold starts:** Render Free sleeps after 15 minutes with zero inbound HTTP requests (~30–60s cold wake-up).
 - **Single-instance production vs multi-instance code:** Production runs 1 Render Free service; multi-instance Redis Pub/Sub fan-out is verified locally (`wsMultiInstance.test.ts`).
-- **Live production hardening:** `CommentaryWorker` now enforces `persistTimeoutMs` (`15_000ms`) and `maxOrderedBufferSize` on fast dispatch after a live probe caught a hung persistence flush at `seq=12058`. `POST /simulate` (`60/60s` admin) and `/innings-history`+`/innings-summary` (`60/60s` IP) now enforce Redis rate limits, WS broadcasts pre-serialize JSON once per room, and routes are wrapped in a React `ErrorBoundary`.
+- **Live production hardening (`d92ebea`):** `CommentaryWorker` now enforces `persistTimeoutMs` (`15_000ms`) and `maxOrderedBufferSize` on fast dispatch after a `2026-12-26T10:36Z` probe caught a hung persistence flush. `POST /simulate` (`60/60s` admin) and `/innings-history`+`/innings-summary` (`60/60s` IP) enforce Redis rate limits, WS broadcasts pre-serialize JSON once per room, and routes are wrapped in a React `ErrorBoundary`.
+- **Transitive dependency advisories:** `pnpm audit --prod --audit-level=moderate` reports 2 high transitive advisories exclusively in the Prisma CLI dependency chain (`effect <=3.22.0` in `@prisma/config` and unused `mysql2 <=3.24.6`; this app uses PostgreSQL `@prisma/adapter-pg`). Zero runtime advisories were found.
 - **Unverified physical-device checks:** Offline PWA install, Voice Ask Match microphone/TTS, and screen-reader AT tests remain manual checklist items (see [docs/KNOWN_LIMITATIONS.md](./docs/KNOWN_LIMITATIONS.md)).
 
 ---

@@ -43,6 +43,7 @@ Enforced directly in PostgreSQL (`20261222150000_phase1_foundation/migration.sql
   - Wicket consistency: `wicket = false` requires `dismissalType IS NULL AND dismissedBatter IS NULL`; `wicket = true` requires both non-null and non-blank `dismissedBatter`.
 - **`Prediction`:** `cycle >= 1`, `innings IN (1, 2)`, `over >= 0`, `points >= 0`, `actualRuns IS NULL OR actualRuns >= 0`.
 - **`OutboxEvent`:** `attempts >= 0`, `seq IS NULL OR seq >= 1`, `status <> 'PROCESSING' OR (leaseOwner IS NOT NULL AND leaseExpiresAt IS NOT NULL)`.
+- **`InningsSummary` (`20261226160000_add_innings_summary/migration.sql`):** `cycle >= 1`, `innings IN (1, 2)`, `UNIQUE (matchId, cycle, innings)`, `FOREIGN KEY (matchId) REFERENCES Match(id) ON DELETE CASCADE`.
 
 ## 4. Row-Lock Sequencing & Prediction Settlement
 
@@ -79,3 +80,4 @@ Both `saveBallCommentary()` and `saveBallCommentaries()` (`packages/db/src/comme
 - Controlled by `pruneOldCycleBalls` (`packages/db/src/balls.ts` / worker sweep every 60 minutes).
 - **Disabled by default (`BALL_RETENTION_ENABLED=false`).**
 - When explicitly opted in, deletes only `Ball` rows older than `BALL_RETENTION_DAYS` (`7`) in cycles strictly older than `BALL_RETENTION_KEEP_COMPLETED_CYCLES` (`1`) in bounded batches (`BALL_RETENTION_BATCH_SIZE = 500`), protecting active cycles, recent completed cycles, and unsettled predictions.
+- **Archive preservation:** `InningsSummary` references `Match` (not `Ball`), so previously persisted AI innings recaps remain permanently readable via `GET /api/matches/:id/innings-history` and `/innings-summary` even if older `Ball` rows are pruned.

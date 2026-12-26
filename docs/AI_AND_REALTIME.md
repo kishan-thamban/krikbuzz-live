@@ -23,7 +23,7 @@
 ### Atomic Persistence & Live Production Telemetry (`7ed4df5` / `4360e53`)
 - Persisted via single-round-trip atomic PostgreSQL CTE (`saveBallCommentary` / `saveBallCommentaries`) emitting `COMMENTARY_UPDATED` (`OutboxEvent.seq = NULL`, `payload.seq = <ball seq>`).
 - **Measured live production verification (2026-12-26T08:46Z, post-deploy):** `lastBallSeq: 9996`, `lastTickStartIntervalMs: 3000`, `lastCommittedIntervalMs: 3231`, `failedOutboxCount: 0`, `commentaryPerMin: 20` vs `simulatorPerMin: 20`, `backlogLagSeqs: 1`, `backlogTrend: "stable"`, `avgQueueWaitMs: 142 ms`, `avgGenerationMs: 2829 ms`, `avgPersistMs: 492 ms`, `avgEndToEndMs: 4962 ms`, `totalSaved: 82`, `totalRetries: 2`, `totalRateLimitHits: 0`, `lateTranscriptionChunks: 0`. Live WS probe replayed/streamed `seq=9993..10000` with `0` duplicates, `0` out-of-order frames, and live `commentary` events for `9997, 9998, 9999`.
-- **Persistence deadlock hardening:** A live probe at `2026-12-26T10:36Z` caught `CommentaryWorker` stalled with `totalGenerated: 41, totalSaved: 0, bufferedCount: 22, avgPersistMs: null, lastError: null`. `flushOrderedBuffer()` now enforces `persistTimeoutMs = 15_000ms` around `saveBallCommentaries()` (releasing `flushingBallIds` and retrying with backoff on hung DB connections), and `tryFastDispatchBall()` now enforces `maxOrderedBufferSize`.
+- **Persistence deadlock hardening (`d92ebea`):** A live probe at `2026-12-26T10:36Z` caught `CommentaryWorker` stalled with `totalGenerated: 41, totalSaved: 0, bufferedCount: 22, avgPersistMs: null, lastError: null`. `flushOrderedBuffer()` now enforces `persistTimeoutMs = 15_000ms` around `saveBallCommentaries()` (releasing `flushingBallIds` and retrying with backoff on hung DB connections), and `tryFastDispatchBall()` enforces `maxOrderedBufferSize`. Post-deploy snapshot (`2026-12-26T10:57Z`, `worker.startedAt: 2026-12-26T10:45:57.381Z`): `totalGenerated: 339`, `totalSaved: 338`, `bufferedCount: 0`, `queueDepth: 1`, `backlogLagSeqs: 1`, `avgPersistMs: 354 ms`.
 - **Earlier steady-state snapshot (2026-12-26T06:53Z):** `avgGenerationMs: 2039 ms`, `avgPersistMs: 320 ms`, `avgEndToEndMs: 3076 ms`, `backlogLagSeqs: 1`, `queueDepth: 0`, `status: "healthy"`, `lateTranscriptionChunks: 0`.
 - **Measured live backlog drain (2026-12-26T07:34Z, post-restart):** `commentaryPerMin: 39` vs `simulatorPerMin: 20` (`backlogTrend: "draining"`, `busySessions: 3`, `totalRateLimitHits: 0`).
 
@@ -40,7 +40,7 @@
 
 ## 3. Chat Moderation (Gemini 3.1 Flash Lite)
 
-- **Status:** **Implemented and tested locally; DISABLED in production** (`chatModeration: false` pending `MODERATION_PROVIDER=llm` on Render).
+- **Status:** **Implemented, tested locally, and enabled in production** (`chatModeration: true` verified on live `/api/capabilities` as of `2026-12-26T10:36Z`; repo/Blueprint default remains `MODERATION_PROVIDER=unconfigured`).
 - **Design:** Deterministic empty/control-char pre-check runs first (no LLM quota spent). `LlmModerationProvider` requests strict JSON `{"allowed": boolean, "reason"?: string}` validated with Zod.
 - **Fail-closed guarantees:**
   - Blocked messages return HTTP **`422`**, are **never persisted**, **never queued**, and **never broadcast**.
@@ -85,13 +85,34 @@ All API-side OpenAI-compatible LLM calls (Ask Match + chat moderation) share an 
 
 ### Isolated Local 50-Client Load Test (`scripts/loadtest-50-ws.mjs`)
 
-> Executed locally against isolated `krikbuzz_test` + Redis DB `/1` on `main` @ `4360e53` (**not** run against production).
+> Executed locally against isolated `krikbuzz_test` + Redis DB `/1` on `main` @ `d92ebea` (**not** run against production).
 
 | Metric | Measured Result | Requirement |
 |---|---:|---:|
 | Concurrent clients receiving all live balls | **50 / 50** (`300 / 300`) | 50 / 50 |
 | Missing / duplicate / out-of-order / errors | **0 / 0 / 0 / 0** | 0 |
 | Reconnect replay (`10` disconnected clients) | **10 / 10** | 10 / 10 |
-| Broadcast latency `p50` / `p95` / `p99` / `max` | **37 / 113 / 114 / 115 ms** | `< 1000 ms` |
-| Connect latency `p50` / `p95` / `max` | `584 / 752 / 754 ms` | — |
-| Memory delta (RSS / heap) | `+0.5 MB` / `+11.49 MB` | Bounded |
+| Broadcast latency `p50` / `p95` / `p99` / `max` | **35 / 63 / 68 / 69 ms** | `< 1000 ms` |
+| Connect latency `p50` / `p95` / `max` | `712 / 893 / 897 ms` | — |
+| Memory delta (RSS / heap) | `+0.57 MB` / `+11.26 MB` | Bounded |
+
+---
+
+## 7. Wicket Web Push Notifications (B1)
+
+- **Status:** Implemented, tested locally, and enabled in live production (`wicketPush: true` on `/api/capabilities` and `/api/push/config` `enabled: true` as of `2026-12-26T10:36Z`; repo/Blueprint default `WEB_PUSH_ENABLED=false`). Real OS notification delivery remains user-confirmed.
+- **Lifecycle:**
+  - `appendNextBall()` enqueues a `WICKET_PUSH` outbox event atomically inside the delivery transaction **only** for genuine wickets when `WEB_PUSH_ENABLED=true`.
+  - `WicketPushWorker` (`apps/worker/src/pushNotifications.ts`) claims `WICKET_PUSH` events with outbox lease fencing and records per-subscription `PushDelivery` claim leases (`PROCESSING` → `SENT` / `FAILED`) keyed by `(matchId, seq, subscriptionId)` so retries and crashes never emit duplicate notifications.
+  - Permanently expired subscriptions (`404`/`410`) are automatically deleted; per-subscription errors (`400`/`413`) mark `FAILED` without blocking others; VAPID auth mismatches (`401`/`403`) fail fast.
+  - Frontend (`WicketAlertsButton.tsx`) never prompts automatically on mount, skips redundant `requestPermission()` when already `"granted"`, compares against the current browser's `getLocalPushSubscription()` endpoint (showing `"Enable on this device"` if another device is subscribed), and uses `waitForActiveServiceWorker()` (`10s` timeout) plus `describePushError()`.
+
+---
+
+## 8. Voice Ask the Match & TTS (B3)
+
+- **Status:** Implemented with verified live UI toggle and fallback messaging; physical microphone capture and TTS playback remain unverified on hardware.
+- **Implementation (`AskMatchPanel.tsx`):**
+  - Uses browser-native `SpeechRecognition` / `webkitSpeechRecognition` (`en-US`, single utterance) when available, populating the Ask Match input (never bypassing validation or grounding).
+  - Uses `window.speechSynthesis` (`SpeechSynthesisUtterance`) with play/stop toggle buttons (`aria-pressed`) on rendered answers, cancelling recognition and speech on unmount.
+  - Hides mic/TTS controls cleanly when unsupported and displays actionable text-only fallback errors (`"Voice input could not capture your question. Please type instead."`) when recognition fails or permission is denied.

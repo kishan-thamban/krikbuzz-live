@@ -18,7 +18,7 @@ Every endpoint path, HTTP method, query parameter, JSON field name, role string,
 
 **Minor additive fields (backward-compatible):**
 - `GET /api/matches/:id/balls` adds `hasMore` and `nextSince` for bounded cursor pagination (`limit` default `300`, max `500`, optional `cycle`).
-- Additional utility endpoints exist: `GET /api/health/details`, `GET /api/capabilities`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/matches/:id`, `GET /api/matches/:id/predictions/me`, `GET /api/matches/:id/chat`, `/api/push/config`, `/api/matches/:id/push-subscriptions*`, and `/api/admin/outbox/*`.
+- Additional utility endpoints exist: `GET /api/health/details`, `GET /api/capabilities`, `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/matches/:id`, `GET /api/matches/:id/predictions/me`, `GET /api/matches/:id/chat`, `GET /api/matches/:id/innings-history`, `GET /api/matches/:id/innings-summary`, `/api/push/config`, `/api/matches/:id/push-subscriptions*`, and `/api/admin/outbox/*`.
 
 ---
 
@@ -30,7 +30,7 @@ Every endpoint path, HTTP method, query parameter, JSON field name, role string,
 |---|---|---|---|---|
 | `GET /api/health` | Public | — | `{ "status": "ok" }` | Liveness only; touches neither DB nor Redis; does not wake simulator |
 | `GET /api/health/details` | Public | — | `{ status, database, redis, failedOutboxCount, worker? }` | Returns `503` if DB, Redis, outbox check, or worker is unhealthy; `worker.commentary` is explicit `null` if enabled and unavailable |
-| `GET /api/capabilities` | Public | — | `{ chatModeration, askMatch, commentary, wicketPush }` | Secret-free runtime flags; live prod currently reports `chatModeration: false, askMatch: true, commentary: true, wicketPush: false` |
+| `GET /api/capabilities` | Public | — | `{ chatModeration, askMatch, commentary, wicketPush }` | Secret-free runtime flags; verified live prod snapshot (`2026-12-26T10:36Z`) reports all four `true` (repo/Blueprint defaults keep moderation, commentary, and push `false`) |
 
 ### Authentication
 

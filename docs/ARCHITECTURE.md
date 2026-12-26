@@ -7,10 +7,10 @@ Krikbuzz Live is structured as a single `pnpm` workspace monorepo deployed acros
 | Package | Path | Responsibility |
 |---|---|---|
 | `@krikbuzz/shared` | `packages/shared` | Pure TypeScript domain rules (`cricket.ts`, `predictions.ts`, `simulator.ts`), Zod API/WS contracts (`contracts.ts`), Redis channel/key helpers (`realtime.ts`), and reusable OpenAI-compatible `LlmClient` (`llm.ts`). |
-| `@krikbuzz/db` | `packages/db` | Prisma 7 schema & migrations, `PrismaPg` client, `Match` row-lock primitive (`matchLock.ts`), delivery append/pagination (`balls.ts`), prediction locking/settlement/leaderboard (`predictions.ts`), chat helpers (`chat.ts`), commentary context/atomic CTE persistence/backlog query (`commentary.ts`), Ask Match fact builder (`matchContext.ts`), outbox leasing/recovery (`outbox.ts`), and Web Push storage/leasing (`push.ts`). |
-| `@krikbuzz/api` | `apps/api` | Express 5 REST API, Argon2id + JWT `tokenVersion` authentication, atomic Redis Lua rate limits & shared LLM quotas, `AskMatchService`, `ModerationProvider`, native `ws` hub (`MatchWebSocketHub`), and optional embedded worker boot (`EMBED_WORKER=true`). |
-| `@krikbuzz/worker` | `apps/worker` | `DemoMatchSimulator` (Redis leader lock, start-to-start 3s loop), `OutboxRelay` (lease-fenced Redis Pub/Sub publisher), `CommentaryWorker` + `GeminiLiveSessionPool` (3-session continuous streaming pool), `WicketPushWorker` (optional VAPID sender), prediction reconciliation sweep, and opt-in `Ball` retention sweep. |
-| `web` | `apps/web` | React 19 + Vite 8 + Tailwind CSS mobile-first SPA, `useMatchStream` reconnect/fallback controller, `MatchSocketClient`, `matchState` stream reducer with `pendingCommentaryBySeq`, `localStorage` scorecard cache, Service Worker (`public/sw.js`), Web Push toggle, and Voice Ask Match controls. |
+| `@krikbuzz/db` | `packages/db` | Prisma 7 schema & migrations, `PrismaPg` client, `Match` row-lock primitive (`matchLock.ts`), delivery append/pagination (`balls.ts`), prediction locking/settlement/leaderboard (`predictions.ts`), chat helpers (`chat.ts`), commentary context/atomic CTE persistence/backlog query (`commentary.ts`), Ask Match & innings summary context builder (`matchContext.ts`), persistent `InningsSummary` archive helpers (`inningsSummary.ts`), outbox leasing/recovery (`outbox.ts`), and Web Push storage/leasing (`push.ts`). |
+| `@krikbuzz/api` | `apps/api` | Express 5 REST API, Argon2id + JWT `tokenVersion` authentication, atomic Redis Lua rate limits & shared LLM quotas, `AskMatchService`, `InningsSummaryService`, `ModerationProvider`, native `ws` hub (`MatchWebSocketHub`), and optional embedded worker boot (`EMBED_WORKER=true`). |
+| `@krikbuzz/worker` | `apps/worker` | `DemoMatchSimulator` (Redis leader lock, start-to-start 3s loop), `OutboxRelay` (lease-fenced Redis Pub/Sub publisher), `CommentaryWorker` + `GeminiLiveSessionPool` (3-session continuous streaming pool with `persistTimeoutMs` guard), `WicketPushWorker` (optional VAPID sender), prediction reconciliation sweep, and opt-in `Ball` retention sweep. |
+| `web` | `apps/web` | React 19 + Vite 8 + Tailwind CSS mobile-first SPA, `useMatchStream` reconnect/fallback controller, `MatchSocketClient`, `matchState` stream reducer with `pendingCommentaryBySeq`, `InningsSummaryCard`, `InningsHistoryPanel`, `ErrorBoundary`, `localStorage` scorecard cache, Service Worker (`public/sw.js`), Web Push toggle, and Voice Ask Match controls. |
 
 ## 2. System & Data-Flow Diagram
 
@@ -27,11 +27,11 @@ flowchart TB
         Relay["OutboxRelay\n(nudge + 10s poll, lease fencing)"]
         Comm["CommentaryWorker\n(continuous pump, atomic CTE flush)"]
         Pool["GeminiLiveSessionPool\n(3 WS sessions, early resolve)"]
-        Push["WicketPushWorker\n(disabled in prod)"]
+        Push["WicketPushWorker\n(VAPID, live-enabled)"]
     end
 
     subgraph Data["Managed Free Data Tier ($0/mo)"]
-        PG[("Neon Free PostgreSQL 17\n(Row Locks, CHECKs, Outbox)")]
+        PG[("Neon Free PostgreSQL 17\n(Row Locks, CHECKs, Outbox, InningsSummary)")]
         Redis[("Upstash Redis Free (TLS)\n(Pub/Sub, Locks, Lua Quotas)")]
     end
 
@@ -44,7 +44,7 @@ flowchart TB
     PWA <-->|"WSS /ws"| WS
     API <--> PG
     API <--> Redis
-    API <-->|"Ask Match + Moderation (when enabled)"| GText
+    API <-->|"Ask Match, Moderation & Innings Summary"| GText
     Sim -->|"FOR UPDATE tx: Ball + OutboxEvent"| PG
     Sim <-->|"sim:lock:<matchId>"| Redis
     Sim -->|"nudge()"| Relay
@@ -64,7 +64,7 @@ flowchart TB
 ### PostgreSQL Row Locking & Transactional Outbox
 - Every ball insertion (`appendNextBall`), prediction submission (`submitPrediction`), and over settlement (`settleOverPredictionsInTx`) acquires `SELECT ... FROM "Match" WHERE "id" = $1 FOR UPDATE` inside a single database transaction.
 - This guarantees unique contiguous `Ball.seq`, atomic `Ball` + `OutboxEvent` persistence, zero lost predictions at over start, and exactly-once settlement (`AND "settledAt" IS NULL`).
-- Non-ball events (`COMMENTARY_UPDATED`, `CHAT_APPROVED`, `PREDICTIONS_SETTLED`) store `OutboxEvent.seq = NULL` so they never head-of-line block `BALL_COMMITTED` delivery.
+- Non-ball events (`COMMENTARY_UPDATED`, `CHAT_APPROVED`, `PREDICTIONS_SETTLED`) store `OutboxEvent.seq = NULL` so they never head-of-line block `BALL_COMMITTED` delivery. Optional `WICKET_PUSH` events are enqueued only when `WEB_PUSH_ENABLED=true`.
 
 ### Redis Keyspace & Multi-Instance Fan-Out
 | Key / Channel Pattern | Purpose |
@@ -116,5 +116,5 @@ See [docs/DATABASE.md](./DATABASE.md) for every index, unique constraint, SQL `C
 | `SIMULATOR_IDLE_PAUSE_MS=300000` | Lets Neon scale to zero; keeps Upstash well under 500k commands/mo | Pauses `demo` after 5 min with no viewers (partial vs literal always-live spec) |
 | Asynchronous Gemini Live commentary (3 sessions, audio discarded) | Genuine every-ball AI text commentary at `~3.1s` end-to-end without blocking ball commits | Slightly higher complexity (rotation, draining state, grounding validation) |
 | Shared Redis Lua LLM quota (`12 RPM`, `450 RPD`, `200 Ask RPD`) | Protects Gemini 3.1 Flash Lite free tier from exhaustion & surprise bills | Rejects excess traffic with `429`/`503` instead of falling back to paid APIs |
-| Fail-closed chat moderation | Guarantees unmoderated/abusive text is never persisted or broadcast | Chat sending returns `503` when `MODERATION_PROVIDER=unconfigured` |
-| Deterministic G2 innings highlights | Zero hallucination, zero migration, preserves 500 RPD quota for Ask + moderation | Not an LLM-generated narrative innings summary (`PARTIAL` for G2) |
+| Fail-closed chat moderation | Guarantees unmoderated/abusive text is never persisted or broadcast | Chat sending returns `503` when `MODERATION_PROVIDER=unconfigured` (default); live prod reports `chatModeration: true` |
+| On-demand persistent AI innings summary archive (G2) | Permanent PostgreSQL `InningsSummary` archive + 24h Redis cache + singleflight lock avoids wasting 500 RPD quota on unwatched looping demo innings | First view of an uncached completed innings makes one Gemini call; falls back to deterministic 3-highlight strip on outage/quota |

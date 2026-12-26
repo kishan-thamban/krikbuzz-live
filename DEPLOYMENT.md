@@ -16,15 +16,16 @@ This guide documents the zero-cost deployment architecture across Vercel Hobby, 
 
 - **Frontend:** https://krikbuzz-live-snowy-seven.vercel.app/
 - **API / WebSocket:** https://krikbuzz-api-w4bw.onrender.com (`wss://krikbuzz-api-w4bw.onrender.com/ws`)
-- **Latest verified `GET /api/capabilities` & `/api/push/config` (2026-12-26T10:36Z):**
+- **Latest verified `GET /api/capabilities` & `/api/push/config` (`2026-12-26T10:36Z` / health `2026-12-26T10:57Z`):**
   ```json
   { "chatModeration": true, "askMatch": true, "commentary": true, "wicketPush": true }
   ```
-  - **Every-ball AI commentary (`commentary: true`):** Enabled via Gemini Live 3-session pool. *(A live persistence-hang deadlock observed at `seq=12058` prompted adding `persistTimeoutMs = 15_000ms` and `maxOrderedBufferSize` enforcement in `tryFastDispatchBall()`; re-verify after redeploying this commit.)*
+  - **Repository Blueprint defaults vs live deployment:** [`render.yaml`](./render.yaml) intentionally keeps `MODERATION_PROVIDER=unconfigured`, `COMMENTARY_ENABLED=false`, and `WEB_PUSH_ENABLED=false` as safe `$0/month` defaults, and relies on application code defaults for `LLM_RPM_LIMIT`, `LLM_DAILY_LIMIT`, `ASK_DAILY_LIMIT`, `COMMENTARY_PROVIDER`, `COMMENTARY_LIVE_*`, and `BALL_RETENTION_*`. Production capability flags above reflect the verified live API responses; exact Render dashboard overrides are not inspected by this repository audit.
+  - **Every-ball AI commentary (`commentary: true`):** Enabled via Gemini Live 3-session pool. Following a `2026-12-26T10:36Z` hung-flush deadlock, `d92ebea` added `persistTimeoutMs = 15_000ms` and `maxOrderedBufferSize` fast-dispatch gating. Post-deploy health snapshot (`2026-12-26T10:57Z`, `worker.startedAt: 2026-12-26T10:45:57.381Z`): `totalGenerated: 339`, `totalSaved: 338`, `bufferedCount: 0`, `queueDepth: 1`, `backlogLagSeqs: 1`, `avgPersistMs: 354`, `failedOutboxCount: 0`.
   - **Ask the Match (`askMatch: true`):** **Verified live in production** via Gemini 3.1 Flash Lite (`POST /api/matches/demo/ask` returned grounded `200`).
-  - **Chat moderation (`chatModeration: true`):** **Enabled in production** (`GET /api/matches/demo/chat` returns `1` persisted approved message).
-  - **Wicket Web Push (`wicketPush: true`):** **Enabled in production** (`/api/push/config` returns `enabled: true` with a valid 87-char P-256 public key).
-  - **Persistent AI innings summaries (`f54a3da`):** **Verified live in production** (`GET /api/matches/demo/innings-history` returned `activeCycle: 54`, `cycle 53 inn 1: completed_with_summary`; `GET .../innings-summary?innings=1&cycle=53` returned `status: "ready"`, `source: "ai"`, `persisted: true`, `hasHeadline: true`, `hasScorecard: true`).
+  - **Chat moderation (`chatModeration: true`):** **Enabled in live production** (`GET /api/matches/demo/chat` returned `1` persisted approved message).
+  - **Wicket Web Push (`wicketPush: true`):** **Enabled in live production** (`/api/push/config` returned `enabled: true` with a valid 87-char P-256 public key).
+  - **Persistent AI innings summaries (`f54a3da`):** **Verified live in production** (`GET /api/matches/demo/innings-history` and `/innings-summary` returned `status: "ready"`, `source: "ai"`, `persisted: true`, `hasHeadline: true`, `hasScorecard: true`).
   - **Security headers & edge probes:** Helmet headers (`CSP`, `COOP`, `CORP`, `Referrer-Policy`, `HSTS`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`) verified live; unauth `POST /simulate` → `401`, unknown match → `404`, negative `?since=-5` → `400`.
 
 ---
@@ -38,10 +39,10 @@ This guide documents the zero-cost deployment architecture across Vercel Hobby, 
   pnpm --filter @krikbuzz/db db:deploy && node apps/api/dist/scripts/seed.js && node apps/api/dist/index.js
   ```
   Running `db:deploy` in `startCommand` ensures failed/canceled builds never mutate production tables.
-- **Render Free cold starts:** After 15 minutes with no inbound HTTP traffic, Render sleeps the container (~30–60s cold wake-up on the next request).
-- **Five-minute idle pause (`SIMULATOR_IDLE_PAUSE_MS=300000`):** After 5 minutes with no active WebSocket clients or non-passive match API traffic, the simulator pauses, releases its Redis leader lock, pauses commentary/push polling, and lets Neon scale to zero while cutting Upstash usage to zero.
+- **Render Free cold starts & UptimeRobot monitoring:** After 15 minutes with no inbound HTTP traffic, Render sleeps the container (~30–60s cold wake-up on the next request). External 5-minute `GET /api/health` monitoring (e.g., UptimeRobot) helps keep the Render Free **web container** awake, preventing cold starts — it does **not** count as an active viewer and does **not** prevent the simulator's 5-minute idle pause.
+- **Five-minute idle pause (`SIMULATOR_IDLE_PAUSE_MS=300000`):** After 5 minutes with no active WebSocket clients or non-passive match API traffic, the simulator pauses, releases its Redis leader lock, pauses commentary/push polling, and lets Neon scale to zero while cutting Upstash usage to zero. Match history and `nextSeq` remain persisted in PostgreSQL across pauses and restarts.
   - **What resumes the simulator:** Opening `/matches/demo` (hits `GET /api/matches/demo` and opens `/ws?matchId=demo&since=...`), or any match mutation (`POST`).
-  - **What does NOT wake or keep it active:** `GET /api/health`, `GET /api/health/details`, `GET /api/capabilities`, `GET /api/matches` (homepage poll), and `GET /api/matches/:id/balls` (passive read). External `GET /api/health` uptime polling does **not** prevent idle pause.
+  - **What does NOT wake or keep it active:** `GET /api/health`, `GET /api/health/details`, `GET /api/capabilities`, `GET /api/matches` (homepage poll), and `GET /api/matches/:id/balls` (passive read).
 
 ---
 
@@ -94,9 +95,9 @@ Never commit `.env` files, API keys, passwords, database URLs, or VAPID private 
 | `LLM_RPM_LIMIT` | `12` | Shared atomic Redis RPM cap (Ask Match + moderation) |
 | `LLM_DAILY_LIMIT` | `450` | Shared UTC-day RPD cap (Ask Match + moderation) |
 | `ASK_RATE_LIMIT` / `ASK_RATE_WINDOW_SEC` / `ASK_DAILY_LIMIT` | `"10"` / `"60"` / `200` | Per-IP + daily Ask Match cap preserving headroom for moderation |
-| `MODERATION_PROVIDER` | `unconfigured` (**set `llm` in Render**) | Enables `LlmModerationProvider` using existing `LLM_*` vars |
+| `MODERATION_PROVIDER` | `unconfigured` (`render.yaml` default) | Set `llm` with `LLM_*` vars to enable chat moderation; live `/api/capabilities` reports `chatModeration: true` (`2026-12-26T10:36Z`) |
 | `MODERATION_TIMEOUT_MS` | `"3000"` | Timeout before fail-closed `503` |
-| `COMMENTARY_ENABLED` | `"false"` in `render.yaml` (`true` verified on live Render) | Enable via Render dashboard override when `LLM_API_KEY` is set |
+| `COMMENTARY_ENABLED` | `"false"` (`render.yaml` default) | Live `/api/capabilities` reports `commentary: true` (`2026-12-26T10:36Z`) |
 | `COMMENTARY_PROVIDER` | `gemini-live` | `gemini-live` or `openai-compatible` |
 | `COMMENTARY_LIVE_MODEL` | `models/gemini-2.5-flash-native-audio-latest` | Live API model ID |
 | `COMMENTARY_LIVE_POOL_SIZE` | `3` | Concurrent persistent Live sessions (`1`–`5`) |
@@ -108,7 +109,7 @@ Never commit `.env` files, API keys, passwords, database URLs, or VAPID private 
 
 | Variable | `render.yaml` / Code Default | Notes |
 |---|---|---|
-| `WEB_PUSH_ENABLED` | `"false"` | Currently `false` in production |
+| `WEB_PUSH_ENABLED` | `"false"` (`render.yaml` default) | Live `/api/capabilities` & `/api/push/config` report `true` (`2026-12-26T10:36Z`) |
 | `VAPID_PUBLIC_KEY` | `sync: false` | Safe to expose via `/api/push/config` |
 | `VAPID_PRIVATE_KEY` | `sync: false` | **Secret** — never commit or expose |
 | `VAPID_SUBJECT` | `sync: false` | `mailto:` or `https://` URI |
@@ -163,4 +164,4 @@ Verify:
 - `GET /api/health` → `200 {"status":"ok"}`.
 - `GET /api/health/details` → `database: "connected"`, `redis: "connected"`, `failedOutboxCount: 0`, `worker.running: true`, and `worker.commentary` present (never omitted when `commentaryEnabled: true`).
 - Opening `https://krikbuzz-live-snowy-seven.vercel.app/matches/demo` wakes the simulator if idle-paused, renders the live scoreboard, advances balls every ~3s over `wss://`, and attaches AI commentary live.
-- **After manually setting `MODERATION_PROVIDER=llm` on Render:** confirm `GET /api/capabilities` returns `"chatModeration": true`, a benign authenticated chat message returns `201` (persisted & broadcast), and an abusive message returns `422` (never persisted or broadcast).
+- When `chatModeration: true`, verify a benign authenticated chat message returns `201` (persisted & broadcast) and an abusive message returns `422` (never persisted or broadcast).
